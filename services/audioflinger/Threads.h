@@ -26,6 +26,7 @@
 #include <android/os/IPowerManager.h>
 #include <afutils/AudioWatchdog.h>
 #include <afutils/NBAIO_Tee.h>
+#include <afutils/SpeakerLeftLimiter.h>
 #include <audio_utils/Balance.h>
 #include <audio_utils/SimpleLog.h>
 #include <datapath/ThreadMetrics.h>
@@ -752,6 +753,14 @@ protected:
     // NO_THREAD_SAFETY_ANALYSIS  GUARDED_BY(mutex())
                 audio_utils::Statistics<double> mLatencyMs{0.995 /* alpha */};
                 audio_utils::Statistics<double> mMonopipePipeDepthStats{0.999 /* alpha */};
+    std::atomic<float> mSpeakerLeftCapAmpl{GAIN_FLOAT_UNITY};
+    std::atomic<float> mSpeakerLeftHighCapAmpl{GAIN_FLOAT_UNITY};
+    std::atomic<bool> mSpeakerLeftMultiband{false};
+    std::atomic<float> mSpeakerLeftMidCapDb{0.0f};
+    std::atomic<float> mSpeakerLeftHighCapDb{0.0f};
+    std::atomic<float> mSpeakerLeftFc1Hz{38.0f};
+    std::atomic<float> mSpeakerLeftFc2Hz{225.0f};
+    std::atomic<float> mSpeakerLeftFc2Q{0.70710678f};
 
                 // Save the last count when we delivered statistics to mediametrics.
                 int64_t                 mLastRecordedTimestampVerifierN = 0;
@@ -1045,6 +1054,14 @@ protected:
     void dumpEffectChains_l(int fd, const Vector<String16>& args) REQUIRES(mutex());
 
 protected:
+    /** Refresh cached speaker left-channel cap amplitude from audio properties. */
+    void refreshSpeakerLeftCap();
+    /**
+     * Compute left-channel multiplier in (0, 1] when active output includes SPEAKER
+     * and stream slider gain (portVolume) exceeds the configured cap threshold.
+     */
+    float getSpeakerLeftScale_l(float portVolume) const REQUIRES(mutex());
+
     AudioStreamIn* mInput = nullptr; // NO_THREAD_SAFETY_ANALYSIS
     AudioStreamOut* mOutput = nullptr; // NO_THREAD_SAFETY_ANALYSIS
 
@@ -1118,7 +1135,7 @@ protected:
             REQUIRES(mutex(), ThreadBase_ThreadLoop) = 0;
 
     void removeTracks_l(const std::vector<sp<IAfTrackBase>>& tracksToRemove) REQUIRES(mutex());
-    status_t handleVoipVolume_l(float *volume) REQUIRES(mutex());
+    bool handleVoipVolume_l(float portVolume, float *left, float *right) REQUIRES(mutex());
 
     // StreamOutHalInterfaceCallback implementation
     virtual     void        onWriteReady();
@@ -1541,6 +1558,11 @@ protected:
     float                           mMasterVolume;
     std::atomic<float>              mMasterBalance{};
     audio_utils::Balance            mBalance;
+    SpeakerLeftLimiter              mSpeakerLeftLimiter;
+    virtual void setSpeakerLeftLimiterParams(float sliderAmpl,
+                                             const SpeakerLeftLimiter::Config& config) {
+        mSpeakerLeftLimiter.setParams(sliderAmpl, config);
+    }
     int                             mNumWrites;
     int                             mNumDelayedWrites;
     bool                            mInWrite;
@@ -1803,6 +1825,20 @@ protected:
                                    mFastMixer->setMasterBalance(balance);
                                }
                            }
+
+    void setSpeakerLeftLimiterParams(float sliderAmpl,
+                                     const SpeakerLeftLimiter::Config& config) final {
+                               if (mFastMixer != nullptr) {
+                                   mFastMixer->setSpeakerLeftLimiter(sliderAmpl, config);
+                               } else {
+                                   PlaybackThread::setSpeakerLeftLimiterParams(sliderAmpl, config);
+                               }
+                           }
+
+    void applyTrackSpeakerLeftCap_l(bool multibandCap, float portVolume,
+                                    float sliderAmpl, bool internalMute, float* leftVol,
+                                    bool* hasCpuSpeakerTrack,
+                                    float* maxCpuSpeakerSliderAmpl) const REQUIRES(mutex());
 
     void updateHalSupportedLatencyModes_l() REQUIRES(mutex());
     void onHalLatencyModesChanged_l() override REQUIRES(mutex());
@@ -2436,6 +2472,7 @@ class MmapThread : public ThreadBase, public virtual IAfMmapThread
     ContainerView<decltype(mActiveTracks), sp<IAfMmapTrack>>
             mActiveMmapTracksView GUARDED_BY(mutex()) {mActiveTracks};
     float mHalVolFloat GUARDED_BY(mutex());
+    float mHalLeftVolFloat GUARDED_BY(mutex());
     std::map<audio_port_handle_t, bool> mClientSilencedStates GUARDED_BY(mutex());
 
     int32_t mNoCallbackWarningCount GUARDED_BY(mutex());

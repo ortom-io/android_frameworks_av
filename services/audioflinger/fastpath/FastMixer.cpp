@@ -99,6 +99,7 @@ void FastMixer::onIdle()
 {
     mPreIdle = *(const FastMixerState *)mCurrent;
     mCurrent = &mPreIdle;
+    mSpeakerLeftLimiter.reset();
 }
 
 void FastMixer::onExit()
@@ -453,6 +454,11 @@ void FastMixer::onWork()
         // mBalance detects zero balance within the class for speed (not needed here).
         mBalance.setBalance(mMasterBalance.load());
         mBalance.process((float *)mMixerBuffer, frameCount);
+        if (mMixerBufferFormat == AUDIO_FORMAT_PCM_FLOAT) {
+            mSpeakerLeftLimiter.process(
+                    static_cast<float *>(mMixerBuffer), frameCount,
+                    mAudioChannelCount, mSampleRate);
+        }
 
         // prepare the buffer used to write to sink
         void *buffer = mSinkBuffer != nullptr ? mSinkBuffer : mMixerBuffer;
