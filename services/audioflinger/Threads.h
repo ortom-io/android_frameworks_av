@@ -1578,6 +1578,9 @@ protected:
     std::atomic<float>              mMasterBalance{};
     audio_utils::Balance            mBalance;
     SpeakerShaper                   mSpeakerShaper;
+    float                           mLastMixedSampleL = 0.0f;
+    float                           mLastMixedSampleR = 0.0f;
+    bool                            mSeekTailDeclick = false;
     virtual void setSpeakerShaperParams(float sliderAmpl,
                                         const SpeakerShaper::Config& config) {
         mSpeakerShaper.setParams(sliderAmpl, config);
