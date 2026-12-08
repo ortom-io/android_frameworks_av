@@ -1,0 +1,287 @@
+/*
+ * Copyright (C) 2026 The LineageOS Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+
+namespace android {
+
+/**
+ * Stereo speaker output shaper for CPU-mixed float PCM buffers.
+ *
+ * Combines asymmetric left-channel (top earpiece speaker) high-shelf ceiling
+ * protection, configurable 2nd/4th-order Butterworth subsonic filtering,
+ * optional music-only dynamic loudness compensation (with low-volume peaking
+ * trim), and lookahead per-band/true-peak/10 ms RMS limiters with
+ * phase-matched L/R crossover delay alignment. Performs 10 ms click-free
+ * crossfading, smooth idle drain, and zero-compute bypass whenever disabled or
+ * routed away from AUDIO_DEVICE_OUT_SPEAKER.
+ */
+class SpeakerShaper {
+public:
+    struct Config {
+        bool multibandCap = false;
+        float midCapDb = 0.0f;
+        float highCapDb = 0.0f;
+        float fc1BaseHz = 38.0f;
+        float fc2BaseHz = 225.0f;
+        float fc2Q = 0.70710678f;
+
+        bool loudnessEnabled = false;
+        float loudnessBassCapDb = 0.0f;
+        float loudnessFcHighHz = 145.0f;
+        float loudnessFcLowHz = 54.0f;
+        float loudnessRefDb = -49.0f;
+        float loudnessLowVolDipHz = 0.0f;
+        float loudnessLowVolDipDb = 0.0f;
+        float loudnessLowVolDipQ = 1.8f;
+        float loudnessLowVolDipStartDb = -49.5f;
+        float loudnessLowVolDipFullDb = -52.5f;
+
+        float subsonicHz = 0.0f;
+        int32_t subsonicOrder = 4;
+        float leftSubsonicHz = 0.0f;
+        int32_t leftSubsonicOrder = 2;
+        float leftBassCeil = 0.0f;
+        float leftPeakCeil = 0.0f;
+        float bassCeil = 0.0f;
+        float bassSplitHz = 160.0f;
+        float peakCeil = 0.0f;
+        float rmsCeil = 0.0f;
+    };
+
+    SpeakerShaper() = default;
+
+    /**
+     * Lock-free control update from MixerThread.
+     * sliderAmpl < 0.0f signals non-speaker output or muted bypass.
+     */
+    void setParams(float sliderAmpl, const Config& config);
+
+    /** Clear filter delay history on stream standby or idle. */
+    void reset();
+
+    /** Process interleaved float PCM stereo buffer in place. */
+    void process(float* buffer, size_t frames, uint32_t channelCount, uint32_t sampleRate);
+
+    // True when audio thread needs to keep feeding idle zero buffers to drain rings/tails.
+    bool needsIdleDrain() const {
+        return !mCtrlFastBypass.load(std::memory_order_relaxed) ||
+                !mCurBypassAll ||
+                mFadeRemaining > 0 ||
+                mLimiterDrainRemaining > 0 ||
+                mPreDeclickRemaining > 0 ||
+                mPendingPreDeclick;
+    }
+
+private:
+    struct BiquadStage {
+        double b0 = 1.0;
+        double b1 = 0.0;
+        double b2 = 0.0;
+        double a1 = 0.0;
+        double a2 = 0.0;
+        double x1 = 0.0;
+        double x2 = 0.0;
+        double y1 = 0.0;
+        double y2 = 0.0;
+
+        void resetState();
+        void setIdentity();
+        void configureHighPass(double fcHz, double q, double sampleRate);
+        void configureHighShelf(double fcHz, double gainDb, double q, double sampleRate);
+        void configurePeaking(double fcHz, double gainDb, double q, double sampleRate);
+        double process(double in);
+    };
+
+    struct FilterChain {
+        static constexpr size_t kMaxStages = 8;
+        BiquadStage stages[kMaxStages];
+        size_t numStages = 0;
+        double preGain = 1.0;
+        bool hasSubsonic = false;
+        bool bypass = true;
+
+        void reset();
+        void resetState();
+        void copyStateFrom(const FilterChain& other);
+        size_t configureSubsonic(double fcHz, int32_t order, double sampleRate);
+        void configureAnchoredDualShelf(size_t startIdx, double fCornerHz,
+                                        double totalDropDb, double stageRatio,
+                                        double sampleRate);
+        void appendPeaking(double fcHz, double gainDb, double q, double sampleRate);
+        double process(double in);
+    };
+
+    struct ControlSnapshot {
+        float sliderAmpl = -1.0f;
+        Config config;
+    };
+
+    /**
+     * Lookahead envelope guard combining O(1) sliding-minimum lookahead with a
+     * cascaded 2x boxcar S-curve smoother for glitch-free limiting.
+     */
+    struct ChannelGuard {
+        static constexpr size_t kMaxLookahead = 512;
+        static constexpr size_t kMaxQueue = kMaxLookahead + 4;
+        static constexpr size_t kMaxBoxcar = (kMaxLookahead / 2) + 2;
+        static constexpr size_t kMaxRmsWindow = kMaxLookahead * 2;
+        std::array<float, kMaxLookahead> ring{};
+        std::array<size_t, kMaxQueue> qIdx{};
+        std::array<double, kMaxQueue> qVal{};
+        std::array<double, kMaxBoxcar> box1{};
+        std::array<double, kMaxBoxcar> box2{};
+        std::array<double, kMaxRmsWindow> rmsBuf{};
+        size_t pos = 0;
+        size_t sampleIdx = 0;
+        size_t qHead = 0;
+        size_t qTail = 0;
+        size_t box1Pos = 0;
+        size_t box2Pos = 0;
+        size_t rmsPos = 0;
+        size_t rmsWin = 1;
+        size_t configuredLa = 0;
+        size_t activeM2 = 1;
+        double sum1 = 1.0;
+        double sum2 = 1.0;
+        double rmsSqSum = 0.0;
+        double relEnv = 1.0;
+        double h0 = 0.0;
+        double h1 = 0.0;
+        double h2 = 0.0;
+
+        void reset();
+        void resetWindow(size_t m2, size_t rWin);
+        float process(float sample, size_t laFrames, double ceiling,
+                      double rmsCeiling, double relCoef, bool truePeak);
+    };
+
+    struct DelayLine {
+        std::array<float, ChannelGuard::kMaxLookahead> ring{};
+        size_t pos = 0;
+
+        void reset();
+        float process(float sample, size_t delayFrames);
+    };
+
+    /**
+     * TPT 2nd-order Linkwitz-Riley crossover (-12 dB/oct per band) whose low+high
+     * sum forms a unity-magnitude 1st-order all-pass network.
+     */
+    struct LinkwitzRileySplit {
+        double gain = 0.0;
+        double s1 = 0.0;
+        double s2 = 0.0;
+
+        void resetState();
+        void configure(double fcHz, double sampleRate);
+        void split(double in, double& lowOut, double& highOut);
+    };
+
+    struct ChannelLimiter {
+        LinkwitzRileySplit bassSplit;
+        ChannelGuard bassGuard;
+        DelayLine highDelay;
+        ChannelGuard totalGuard;
+        DelayLine peakDelay;
+
+        void reset(bool full);
+        void configureSplit(double fcHz, double sampleRate);
+        float process(float sample, size_t laFrames, double bassCeil, bool alignBass,
+                      double peakCeil, double rmsCeil, bool alignPeak,
+                      double bassRelCoef, double guardRelCoef);
+    };
+
+    void reconfigure(const ControlSnapshot& ctrl, uint32_t sampleRate);
+    double processChannel(double rawSample, double curIn, double prevIn,
+                          FilterChain& prevChain, FilterChain& curChain,
+                          bool isFading, double alpha);
+
+    // Control plane written by MixerThread, read lock-free by audio thread via mCtrlSeq.
+    std::atomic<uint32_t> mCtrlSeq{0};
+    std::atomic<bool> mCtrlFastBypass{true};
+    std::atomic<float> mCtrlSliderAmpl{-1.0f};
+    std::atomic<bool> mCtrlMultibandCap{false};
+    std::atomic<float> mCtrlMidCapDb{0.0f};
+    std::atomic<float> mCtrlHighCapDb{0.0f};
+    std::atomic<float> mCtrlFc1BaseHz{38.0f};
+    std::atomic<float> mCtrlFc2BaseHz{225.0f};
+    std::atomic<float> mCtrlFc2Q{0.70710678f};
+    std::atomic<bool> mCtrlLoudnessEnabled{false};
+    std::atomic<float> mCtrlLoudnessBassCapDb{0.0f};
+    std::atomic<float> mCtrlLoudnessFcHighHz{145.0f};
+    std::atomic<float> mCtrlLoudnessFcLowHz{54.0f};
+    std::atomic<float> mCtrlLoudnessRefDb{-49.0f};
+    std::atomic<float> mCtrlLoudnessLowVolDipHz{0.0f};
+    std::atomic<float> mCtrlLoudnessLowVolDipDb{0.0f};
+    std::atomic<float> mCtrlLoudnessLowVolDipQ{1.8f};
+    std::atomic<float> mCtrlLoudnessLowVolDipStartDb{-49.5f};
+    std::atomic<float> mCtrlLoudnessLowVolDipFullDb{-52.5f};
+    std::atomic<float> mCtrlSubsonicHz{0.0f};
+    std::atomic<int32_t> mCtrlSubsonicOrder{4};
+    std::atomic<float> mCtrlLeftSubsonicHz{0.0f};
+    std::atomic<int32_t> mCtrlLeftSubsonicOrder{2};
+    std::atomic<float> mCtrlLeftBassCeil{0.0f};
+    std::atomic<float> mCtrlLeftPeakCeil{0.0f};
+    std::atomic<float> mCtrlBassCeil{0.0f};
+    std::atomic<float> mCtrlBassSplitHz{160.0f};
+    std::atomic<float> mCtrlPeakCeil{0.0f};
+    std::atomic<float> mCtrlRmsCeil{0.0f};
+    std::atomic<bool> mResetRequested{false};
+
+    // Audio thread state.
+    FilterChain mCurLeft;
+    FilterChain mCurRight;
+    FilterChain mPrevLeft;
+    FilterChain mPrevRight;
+    ChannelLimiter mLimiterLeft;
+    ChannelLimiter mLimiterRight;
+
+    bool mCurBypassAll = true;
+    bool mCurUsedNorm = false;
+    bool mPrevUsedNorm = false;
+    double mCurInvSlider = 1.0;
+    double mPrevFadeInvSlider = 1.0;
+    double mCurLeftBassCeil = 0.0;
+    double mCurLeftPeakCeil = 0.0;
+    double mCurBassCeil = 0.0;
+    double mCurPeakCeil = 0.0;
+    double mCurRmsCeil = 0.0;
+    double mBassRelCoef = 1.0;
+    double mGuardRelCoef = 1.0;
+    size_t mGuardLaFrames = 0;
+    size_t mLimiterDrainRemaining = 0;
+    double mLastPreLimL = 0.0;
+    double mLastPreLimR = 0.0;
+    double mPreDeclickL = 0.0;
+    double mPreDeclickR = 0.0;
+    bool mInitialized = false;
+    bool mPendingPreDeclick = false;
+    size_t mFadeRemaining = 0;
+    size_t mFadeTotal = 1;
+    size_t mPreDeclickRemaining = 0;
+    size_t mPreDeclickTotal = 1;
+
+    uint32_t mLastAppliedSeq = 0;
+    uint32_t mLastSampleRate = 0;
+};
+
+} // namespace android

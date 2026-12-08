@@ -99,7 +99,7 @@ void FastMixer::onIdle()
 {
     mPreIdle = *(const FastMixerState *)mCurrent;
     mCurrent = &mPreIdle;
-    mSpeakerLeftLimiter.reset();
+    mSpeakerShaper.reset();
 }
 
 void FastMixer::onExit()
@@ -455,7 +455,7 @@ void FastMixer::onWork()
         mBalance.setBalance(mMasterBalance.load());
         mBalance.process((float *)mMixerBuffer, frameCount);
         if (mMixerBufferFormat == AUDIO_FORMAT_PCM_FLOAT) {
-            mSpeakerLeftLimiter.process(
+            mSpeakerShaper.process(
                     static_cast<float *>(mMixerBuffer), frameCount,
                     mAudioChannelCount, mSampleRate);
         }

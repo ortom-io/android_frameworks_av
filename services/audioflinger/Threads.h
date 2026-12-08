@@ -26,7 +26,7 @@
 #include <android/os/IPowerManager.h>
 #include <afutils/AudioWatchdog.h>
 #include <afutils/NBAIO_Tee.h>
-#include <afutils/SpeakerLeftLimiter.h>
+#include <afutils/SpeakerShaper.h>
 #include <audio_utils/Balance.h>
 #include <audio_utils/SimpleLog.h>
 #include <datapath/ThreadMetrics.h>
@@ -754,13 +754,32 @@ protected:
                 audio_utils::Statistics<double> mLatencyMs{0.995 /* alpha */};
                 audio_utils::Statistics<double> mMonopipePipeDepthStats{0.999 /* alpha */};
     std::atomic<float> mSpeakerLeftCapAmpl{GAIN_FLOAT_UNITY};
-    std::atomic<float> mSpeakerLeftHighCapAmpl{GAIN_FLOAT_UNITY};
     std::atomic<bool> mSpeakerLeftMultiband{false};
     std::atomic<float> mSpeakerLeftMidCapDb{0.0f};
     std::atomic<float> mSpeakerLeftHighCapDb{0.0f};
     std::atomic<float> mSpeakerLeftFc1Hz{38.0f};
     std::atomic<float> mSpeakerLeftFc2Hz{225.0f};
     std::atomic<float> mSpeakerLeftFc2Q{0.70710678f};
+    std::atomic<bool> mSpeakerLoudness{false};
+    std::atomic<float> mSpeakerLoudnessBassCapDb{0.0f};
+    std::atomic<float> mSpeakerLoudnessFcHighHz{145.0f};
+    std::atomic<float> mSpeakerLoudnessFcLowHz{54.0f};
+    std::atomic<float> mSpeakerLoudnessRefDb{-49.0f};
+    std::atomic<float> mSpeakerLoudnessDipHz{0.0f};
+    std::atomic<float> mSpeakerLoudnessDipDb{0.0f};
+    std::atomic<float> mSpeakerLoudnessDipQ{1.8f};
+    std::atomic<float> mSpeakerLoudnessDipStartDb{-49.5f};
+    std::atomic<float> mSpeakerLoudnessDipFullDb{-52.5f};
+    std::atomic<float> mSpeakerSubsonicHz{0.0f};
+    std::atomic<int32_t> mSpeakerSubsonicOrder{4};
+    std::atomic<float> mSpeakerLeftSubsonicHz{0.0f};
+    std::atomic<int32_t> mSpeakerLeftSubsonicOrder{2};
+    std::atomic<float> mSpeakerLeftBassCeil{0.0f};
+    std::atomic<float> mSpeakerLeftPeakCeil{0.0f};
+    std::atomic<float> mSpeakerBassCeil{0.0f};
+    std::atomic<float> mSpeakerBassSplitHz{160.0f};
+    std::atomic<float> mSpeakerPeakCeil{0.0f};
+    std::atomic<float> mSpeakerRmsCeil{0.0f};
 
                 // Save the last count when we delivered statistics to mediametrics.
                 int64_t                 mLastRecordedTimestampVerifierN = 0;
@@ -1558,10 +1577,10 @@ protected:
     float                           mMasterVolume;
     std::atomic<float>              mMasterBalance{};
     audio_utils::Balance            mBalance;
-    SpeakerLeftLimiter              mSpeakerLeftLimiter;
-    virtual void setSpeakerLeftLimiterParams(float sliderAmpl,
-                                             const SpeakerLeftLimiter::Config& config) {
-        mSpeakerLeftLimiter.setParams(sliderAmpl, config);
+    SpeakerShaper                   mSpeakerShaper;
+    virtual void setSpeakerShaperParams(float sliderAmpl,
+                                        const SpeakerShaper::Config& config) {
+        mSpeakerShaper.setParams(sliderAmpl, config);
     }
     int                             mNumWrites;
     int                             mNumDelayedWrites;
@@ -1826,23 +1845,28 @@ protected:
                                }
                            }
 
-    void setSpeakerLeftLimiterParams(float sliderAmpl,
-                                     const SpeakerLeftLimiter::Config& config) final {
+    void setSpeakerShaperParams(float sliderAmpl,
+                                const SpeakerShaper::Config& config) final {
                                if (mFastMixer != nullptr) {
-                                   mFastMixer->setSpeakerLeftLimiter(sliderAmpl, config);
+                                   mFastMixer->setSpeakerShaper(sliderAmpl, config);
                                } else {
-                                   PlaybackThread::setSpeakerLeftLimiterParams(sliderAmpl, config);
+                                   PlaybackThread::setSpeakerShaperParams(sliderAmpl, config);
                                }
                            }
 
     void applyTrackSpeakerLeftCap_l(bool multibandCap, float portVolume,
-                                    float sliderAmpl, bool internalMute, float* leftVol,
+                                    float sliderAmpl, audio_stream_type_t streamType,
+                                    bool internalMute, float* leftVol,
                                     bool* hasCpuSpeakerTrack,
+                                    bool* hasMusicSpeakerTrack,
                                     float* maxCpuSpeakerSliderAmpl) const REQUIRES(mutex());
 
     void updateHalSupportedLatencyModes_l() REQUIRES(mutex());
     void onHalLatencyModesChanged_l() override REQUIRES(mutex());
     void setHalLatencyMode_l() override REQUIRES(mutex());
+
+    float mLastSpeakerShaperSliderAmpl = -1.0f;
+    bool mLastSpeakerShaperHasMusic = false;
 };
 
 class DirectOutputThread : public PlaybackThread, public virtual IAfDirectOutputThread {

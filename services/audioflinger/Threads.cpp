@@ -715,11 +715,8 @@ void ThreadBase::refreshSpeakerLeftCap()
             "persist.audio.speaker_cap_mid_db", "sys.audio.speaker_cap_mid_db", 0.0f);
     const float highDb = readSpeakerFloatProp(
             "persist.audio.speaker_cap_high_db", "sys.audio.speaker_cap_high_db", 0.0f);
-    const float clampedHighDb = std::min(midDb, highDb);
-    const float highAmpl = (clampedHighDb >= 0.f) ? GAIN_FLOAT_UNITY : powf(10.0f, clampedHighDb * 0.05f);
     mSpeakerLeftMidCapDb.store(midDb, std::memory_order_relaxed);
     mSpeakerLeftHighCapDb.store(highDb, std::memory_order_relaxed);
-    mSpeakerLeftHighCapAmpl.store(highAmpl, std::memory_order_relaxed);
     mSpeakerLeftFc1Hz.store(
             readSpeakerFloatProp("persist.audio.speaker_cap_fc1_hz",
                                  "sys.audio.speaker_cap_fc1_hz", 38.0f),
@@ -731,6 +728,86 @@ void ThreadBase::refreshSpeakerLeftCap()
     mSpeakerLeftFc2Q.store(
             readSpeakerFloatProp("persist.audio.speaker_cap_fc2_q",
                                  "sys.audio.speaker_cap_fc2_q", 0.70710678f),
+            std::memory_order_relaxed);
+    mSpeakerLoudness.store(
+            readSpeakerBoolProp("persist.audio.speaker_loudness",
+                                "sys.audio.speaker_loudness", false),
+            std::memory_order_relaxed);
+    mSpeakerLoudnessBassCapDb.store(
+            readSpeakerFloatProp("persist.audio.speaker_loudness_bass_db",
+                                 "sys.audio.speaker_loudness_bass_db", 0.0f),
+            std::memory_order_relaxed);
+    mSpeakerLoudnessFcHighHz.store(
+            readSpeakerFloatProp("persist.audio.speaker_loudness_fc_high_hz",
+                                 "sys.audio.speaker_loudness_fc_high_hz", 145.0f),
+            std::memory_order_relaxed);
+    mSpeakerLoudnessFcLowHz.store(
+            readSpeakerFloatProp("persist.audio.speaker_loudness_fc_low_hz",
+                                 "sys.audio.speaker_loudness_fc_low_hz", 54.0f),
+            std::memory_order_relaxed);
+    mSpeakerLoudnessRefDb.store(
+            readSpeakerFloatProp("persist.audio.speaker_loudness_ref_db",
+                                 "sys.audio.speaker_loudness_ref_db", -49.0f),
+            std::memory_order_relaxed);
+    mSpeakerLoudnessDipHz.store(
+            readSpeakerFloatProp("persist.audio.speaker_loudness_dip_hz",
+                                 "sys.audio.speaker_loudness_dip_hz", 0.0f),
+            std::memory_order_relaxed);
+    mSpeakerLoudnessDipDb.store(
+            readSpeakerFloatProp("persist.audio.speaker_loudness_dip_db",
+                                 "sys.audio.speaker_loudness_dip_db", 0.0f),
+            std::memory_order_relaxed);
+    mSpeakerLoudnessDipQ.store(
+            readSpeakerFloatProp("persist.audio.speaker_loudness_dip_q",
+                                 "sys.audio.speaker_loudness_dip_q", 1.8f),
+            std::memory_order_relaxed);
+    mSpeakerLoudnessDipStartDb.store(
+            readSpeakerFloatProp("persist.audio.speaker_loudness_dip_start_db",
+                                 "sys.audio.speaker_loudness_dip_start_db", -49.5f),
+            std::memory_order_relaxed);
+    mSpeakerLoudnessDipFullDb.store(
+            readSpeakerFloatProp("persist.audio.speaker_loudness_dip_full_db",
+                                 "sys.audio.speaker_loudness_dip_full_db", -52.5f),
+            std::memory_order_relaxed);
+    mSpeakerSubsonicHz.store(
+            readSpeakerFloatProp("persist.audio.speaker_subsonic_hz",
+                                 "sys.audio.speaker_subsonic_hz", 0.0f),
+            std::memory_order_relaxed);
+    const float orderF = readSpeakerFloatProp(
+            "persist.audio.speaker_subsonic_order",
+            "sys.audio.speaker_subsonic_order", 4.0f);
+    mSpeakerSubsonicOrder.store((orderF >= 3.5f) ? 4 : 2, std::memory_order_relaxed);
+    mSpeakerLeftSubsonicHz.store(
+            readSpeakerFloatProp("persist.audio.speaker_left_subsonic_hz",
+                                 "sys.audio.speaker_left_subsonic_hz", 0.0f),
+            std::memory_order_relaxed);
+    const float leftOrderF = readSpeakerFloatProp(
+            "persist.audio.speaker_left_subsonic_order",
+            "sys.audio.speaker_left_subsonic_order", 2.0f);
+    mSpeakerLeftSubsonicOrder.store((leftOrderF >= 3.5f) ? 4 : 2, std::memory_order_relaxed);
+    mSpeakerLeftBassCeil.store(
+            readSpeakerFloatProp("persist.audio.speaker_left_bass_ceil",
+                                 "sys.audio.speaker_left_bass_ceil", 0.0f),
+            std::memory_order_relaxed);
+    mSpeakerLeftPeakCeil.store(
+            readSpeakerFloatProp("persist.audio.speaker_left_peak_ceil",
+                                 "sys.audio.speaker_left_peak_ceil", 0.0f),
+            std::memory_order_relaxed);
+    mSpeakerBassCeil.store(
+            readSpeakerFloatProp("persist.audio.speaker_bass_ceil",
+                                 "sys.audio.speaker_bass_ceil", 0.0f),
+            std::memory_order_relaxed);
+    mSpeakerBassSplitHz.store(
+            readSpeakerFloatProp("persist.audio.speaker_bass_split_hz",
+                                 "sys.audio.speaker_bass_split_hz", 160.0f),
+            std::memory_order_relaxed);
+    mSpeakerPeakCeil.store(
+            readSpeakerFloatProp("persist.audio.speaker_peak_ceil",
+                                 "sys.audio.speaker_peak_ceil", 0.0f),
+            std::memory_order_relaxed);
+    mSpeakerRmsCeil.store(
+            readSpeakerFloatProp("persist.audio.speaker_rms_ceil",
+                                 "sys.audio.speaker_rms_ceil", 0.0f),
             std::memory_order_relaxed);
 }
 
@@ -1200,15 +1277,38 @@ void ThreadBase::dumpBase_l(int fd, const Vector<String16>& /* args */)
             dumpDeviceTypes(outDeviceTypes_l()).c_str(), toString(outDeviceTypes_l()).c_str());
     const float capAmpl = mSpeakerLeftCapAmpl.load(std::memory_order_relaxed);
     const bool multiband = mSpeakerLeftMultiband.load(std::memory_order_relaxed);
-    if (isOutput() && (capAmpl < GAIN_FLOAT_UNITY || multiband)) {
-        dprintf(fd, "  Speaker left cap ampl: %f (multiband=%d mid=%.1f high=%.1f fc=%.0f/%.0f "
-                "q2=%.2f)\n",
+    const bool loudness = mSpeakerLoudness.load(std::memory_order_relaxed);
+    const float subHz = mSpeakerSubsonicHz.load(std::memory_order_relaxed);
+    const float leftSubHz = mSpeakerLeftSubsonicHz.load(std::memory_order_relaxed);
+    const float leftBassCeil = mSpeakerLeftBassCeil.load(std::memory_order_relaxed);
+    const float leftPeakCeil = mSpeakerLeftPeakCeil.load(std::memory_order_relaxed);
+    const float bassCeil = mSpeakerBassCeil.load(std::memory_order_relaxed);
+    const float peakCeil = mSpeakerPeakCeil.load(std::memory_order_relaxed);
+    const float rmsCeil = mSpeakerRmsCeil.load(std::memory_order_relaxed);
+    if (isOutput() && (capAmpl < GAIN_FLOAT_UNITY || multiband || loudness || subHz > 0.0f ||
+            leftSubHz > 0.0f || leftBassCeil > 0.0f || leftPeakCeil > 0.0f ||
+            bassCeil > 0.0f || peakCeil > 0.0f || rmsCeil > 0.0f)) {
+        dprintf(fd, "  Speaker shaper: capAmpl=%f multiband=%d mid=%.1f high=%.1f fc=%.0f/%.0f "
+                "q2=%.2f loudness=%d bass=%.1f fcCorner=%.0f->%.0f ref=%.1f dip=%.1f@%.0fHz(Q%.1f) sub=%.0fHz(ord%d) "
+                "lSub=%.0fHz(ord%d) lCeil=%.2f/%.2f rCeil=%.2f/%.2f(split=%.0fHz,rms=%.3f)\n",
                 capAmpl, multiband ? 1 : 0,
                 mSpeakerLeftMidCapDb.load(std::memory_order_relaxed),
                 mSpeakerLeftHighCapDb.load(std::memory_order_relaxed),
                 mSpeakerLeftFc1Hz.load(std::memory_order_relaxed),
                 mSpeakerLeftFc2Hz.load(std::memory_order_relaxed),
-                mSpeakerLeftFc2Q.load(std::memory_order_relaxed));
+                mSpeakerLeftFc2Q.load(std::memory_order_relaxed),
+                loudness ? 1 : 0,
+                mSpeakerLoudnessBassCapDb.load(std::memory_order_relaxed),
+                mSpeakerLoudnessFcHighHz.load(std::memory_order_relaxed),
+                mSpeakerLoudnessFcLowHz.load(std::memory_order_relaxed),
+                mSpeakerLoudnessRefDb.load(std::memory_order_relaxed),
+                mSpeakerLoudnessDipDb.load(std::memory_order_relaxed),
+                mSpeakerLoudnessDipHz.load(std::memory_order_relaxed),
+                mSpeakerLoudnessDipQ.load(std::memory_order_relaxed),
+                subHz, mSpeakerSubsonicOrder.load(std::memory_order_relaxed),
+                leftSubHz, mSpeakerLeftSubsonicOrder.load(std::memory_order_relaxed),
+                leftBassCeil, leftPeakCeil, bassCeil, peakCeil,
+                mSpeakerBassSplitHz.load(std::memory_order_relaxed), rmsCeil);
     }
     dprintf(fd, "  Input device: %#x (%s)\n",
             inDeviceType_l(), toString(inDeviceType_l()).c_str());
@@ -4371,6 +4471,17 @@ NO_THREAD_SAFETY_ANALYSIS  // manual locking of AudioFlinger
             // TODO use mSleepTimeUs == 0 as an additional condition.
             uint32_t mixerChannelCount = mEffectBufferValid ?
                         audio_channel_count_from_out_mask(mMixerChannelMask) : mChannelCount;
+            const bool canIdleDrainShaper = !hasFastMixer() && !mStandby &&
+                    (mType == MIXER || mType == DUPLICATING) &&
+                    mMixerBufferEnabled && (mMixerBuffer != nullptr) &&
+                    (mMixerBufferFormat == AUDIO_FORMAT_PCM_FLOAT) &&
+                    !mMixerBufferValid && !mEffectBufferValid &&
+                    !mHasDataCopiedToSinkBuffer && (mSleepTimeUs == 0) &&
+                    mSpeakerShaper.needsIdleDrain();
+            if (canIdleDrainShaper) {
+                memset(mMixerBuffer, 0, mMixerBufferSize);
+                mMixerBufferValid = true;
+            }
             if (mMixerBufferValid && (mEffectBufferValid || !mHasDataCopiedToSinkBuffer)) {
                 void *buffer = mEffectBufferValid ? mEffectBuffer : mSinkBuffer;
                 audio_format_t format = mEffectBufferValid ? mEffectBufferFormat : mFormat;
@@ -4393,7 +4504,7 @@ NO_THREAD_SAFETY_ANALYSIS  // manual locking of AudioFlinger
                         mBalance.setBalance(mMasterBalance.load());
                         mBalance.process((float *)mMixerBuffer, mNormalFrameCount);
                         if (mMixerBufferFormat == AUDIO_FORMAT_PCM_FLOAT) {
-                            mSpeakerLeftLimiter.process(
+                            mSpeakerShaper.process(
                                     static_cast<float *>(mMixerBuffer), mNormalFrameCount,
                                     mChannelCount, mSampleRate);
                         }
@@ -4482,7 +4593,7 @@ NO_THREAD_SAFETY_ANALYSIS  // manual locking of AudioFlinger
                 mBalance.setBalance(mMasterBalance.load());
                 mBalance.process((float *)effectBuffer, mNormalFrameCount);
                 if (mEffectBufferFormat == AUDIO_FORMAT_PCM_FLOAT) {
-                    mSpeakerLeftLimiter.process(
+                    mSpeakerShaper.process(
                             static_cast<float *>(effectBuffer), mNormalFrameCount,
                             mChannelCount, mSampleRate);
                 }
@@ -5508,7 +5619,9 @@ void MixerThread::threadLoop_standby()
             sq->end(false /*didModify*/);
         }
     }
-    mSpeakerLeftLimiter.reset();
+    mLastSpeakerShaperSliderAmpl = -1.0f;
+    mLastSpeakerShaperHasMusic = false;
+    mSpeakerShaper.reset();
     PlaybackThread::threadLoop_standby();
 }
 
@@ -5635,16 +5748,20 @@ void MixerThread::threadLoop_sleepTime()
 
 // prepareTracks_l() must be called with ThreadBase::mutex() held
 void MixerThread::applyTrackSpeakerLeftCap_l(bool multibandCap, float portVolume,
-                                              float sliderAmpl, bool internalMute, float* leftVol,
+                                              float sliderAmpl, audio_stream_type_t streamType,
+                                              bool internalMute, float* leftVol,
                                               bool* hasCpuSpeakerTrack,
+                                              bool* hasMusicSpeakerTrack,
                                               float* maxCpuSpeakerSliderAmpl) const
 {
-    if (multibandCap) {
-        if (!internalMute && sliderAmpl > 0.f) {
-            *hasCpuSpeakerTrack = true;
-            *maxCpuSpeakerSliderAmpl = std::max(*maxCpuSpeakerSliderAmpl, sliderAmpl);
+    if (!internalMute && sliderAmpl > 0.f) {
+        *hasCpuSpeakerTrack = true;
+        if (streamType == AUDIO_STREAM_MUSIC) {
+            *hasMusicSpeakerTrack = true;
         }
-    } else {
+        *maxCpuSpeakerSliderAmpl = std::max(*maxCpuSpeakerSliderAmpl, sliderAmpl);
+    }
+    if (!multibandCap) {
         *leftVol *= getSpeakerLeftScale_l(portVolume);
     }
 }
@@ -5740,6 +5857,7 @@ PlaybackThread::mixer_state MixerThread::prepareTracks_l(
     const bool multibandCap = mSpeakerLeftMultiband.load(std::memory_order_relaxed);
     float maxCpuSpeakerSliderAmpl = 0.0f;
     bool hasCpuSpeakerTrack = false;
+    bool hasMusicSpeakerTrack = false;
     for (const auto& t : mActivePlaybackTracksView) {
         // this const just means the local variable doesn't change
         IAfTrack* const track = t.get();
@@ -5955,8 +6073,9 @@ PlaybackThread::mixer_state MixerThread::prepareTracks_l(
                 vrf *= voipRight * vh;
                 if (!voipHandledByHal) {
                     applyTrackSpeakerLeftCap_l(multibandCap, portVolume, voipRight,
-                                               track->getInternalMute(), &vlf,
-                                               &hasCpuSpeakerTrack, &maxCpuSpeakerSliderAmpl);
+                                               track->streamType(), track->getInternalMute(),
+                                               &vlf, &hasCpuSpeakerTrack,
+                                               &hasMusicSpeakerTrack, &maxCpuSpeakerSliderAmpl);
                 }
 
                 if (track->getInternalMute()) {
@@ -6182,8 +6301,9 @@ PlaybackThread::mixer_state MixerThread::prepareTracks_l(
                 vrf *= vRight * vh;
                 if (!voipHandledByHal) {
                     applyTrackSpeakerLeftCap_l(multibandCap, portVolume, vRight,
-                                               track->getInternalMute(), &vlf,
-                                               &hasCpuSpeakerTrack, &maxCpuSpeakerSliderAmpl);
+                                               track->streamType(), track->getInternalMute(),
+                                               &vlf, &hasCpuSpeakerTrack,
+                                               &hasMusicSpeakerTrack, &maxCpuSpeakerSliderAmpl);
                 }
                 // assuming master volume and stream type volume each go up to 1.0,
                 // then derive vl and vr as U8.24 versions for the effect chain
@@ -6533,19 +6653,54 @@ PlaybackThread::mixer_state MixerThread::prepareTracks_l(
         mixerStatus = MIXER_TRACKS_READY;
     }
 
-    float limiterSliderAmpl = -1.0f;
-    SpeakerLeftLimiter::Config limiterConfig;
-    if (multibandCap && hasCpuSpeakerTrack &&
-            maxCpuSpeakerSliderAmpl > mSpeakerLeftHighCapAmpl.load(std::memory_order_relaxed) &&
-            outDeviceTypes_l().count(AUDIO_DEVICE_OUT_SPEAKER) > 0) {
-        limiterSliderAmpl = maxCpuSpeakerSliderAmpl;
-        limiterConfig.midCapDb = mSpeakerLeftMidCapDb.load(std::memory_order_relaxed);
-        limiterConfig.highCapDb = mSpeakerLeftHighCapDb.load(std::memory_order_relaxed);
-        limiterConfig.fc1BaseHz = mSpeakerLeftFc1Hz.load(std::memory_order_relaxed);
-        limiterConfig.fc2BaseHz = mSpeakerLeftFc2Hz.load(std::memory_order_relaxed);
-        limiterConfig.fc2Q = mSpeakerLeftFc2Q.load(std::memory_order_relaxed);
+    float shaperSliderAmpl = -1.0f;
+    SpeakerShaper::Config shaperConfig;
+    const bool loudnessEnabled = mSpeakerLoudness.load(std::memory_order_relaxed);
+    const bool onSpeaker = outDeviceTypes_l().count(AUDIO_DEVICE_OUT_SPEAKER) > 0;
+    if (!onSpeaker) {
+        mLastSpeakerShaperSliderAmpl = -1.0f;
+        mLastSpeakerShaperHasMusic = false;
+    } else if (hasCpuSpeakerTrack) {
+        mLastSpeakerShaperSliderAmpl = maxCpuSpeakerSliderAmpl;
+        mLastSpeakerShaperHasMusic = hasMusicSpeakerTrack;
     }
-    setSpeakerLeftLimiterParams(limiterSliderAmpl, limiterConfig);
+    if (onSpeaker && (hasCpuSpeakerTrack || mLastSpeakerShaperSliderAmpl > 0.0f)) {
+        shaperSliderAmpl = hasCpuSpeakerTrack
+                ? maxCpuSpeakerSliderAmpl
+                : mLastSpeakerShaperSliderAmpl;
+        const bool effectiveMusicTrack = hasCpuSpeakerTrack
+                ? hasMusicSpeakerTrack
+                : mLastSpeakerShaperHasMusic;
+        shaperConfig.multibandCap = multibandCap;
+        shaperConfig.midCapDb = mSpeakerLeftMidCapDb.load(std::memory_order_relaxed);
+        shaperConfig.highCapDb = mSpeakerLeftHighCapDb.load(std::memory_order_relaxed);
+        shaperConfig.fc1BaseHz = mSpeakerLeftFc1Hz.load(std::memory_order_relaxed);
+        shaperConfig.fc2BaseHz = mSpeakerLeftFc2Hz.load(std::memory_order_relaxed);
+        shaperConfig.fc2Q = mSpeakerLeftFc2Q.load(std::memory_order_relaxed);
+        shaperConfig.loudnessEnabled = loudnessEnabled && effectiveMusicTrack;
+        shaperConfig.loudnessBassCapDb = mSpeakerLoudnessBassCapDb.load(std::memory_order_relaxed);
+        shaperConfig.loudnessFcHighHz = mSpeakerLoudnessFcHighHz.load(std::memory_order_relaxed);
+        shaperConfig.loudnessFcLowHz = mSpeakerLoudnessFcLowHz.load(std::memory_order_relaxed);
+        shaperConfig.loudnessRefDb = mSpeakerLoudnessRefDb.load(std::memory_order_relaxed);
+        shaperConfig.loudnessLowVolDipHz = mSpeakerLoudnessDipHz.load(std::memory_order_relaxed);
+        shaperConfig.loudnessLowVolDipDb = mSpeakerLoudnessDipDb.load(std::memory_order_relaxed);
+        shaperConfig.loudnessLowVolDipQ = mSpeakerLoudnessDipQ.load(std::memory_order_relaxed);
+        shaperConfig.loudnessLowVolDipStartDb =
+                mSpeakerLoudnessDipStartDb.load(std::memory_order_relaxed);
+        shaperConfig.loudnessLowVolDipFullDb =
+                mSpeakerLoudnessDipFullDb.load(std::memory_order_relaxed);
+        shaperConfig.subsonicHz = mSpeakerSubsonicHz.load(std::memory_order_relaxed);
+        shaperConfig.subsonicOrder = mSpeakerSubsonicOrder.load(std::memory_order_relaxed);
+        shaperConfig.leftSubsonicHz = mSpeakerLeftSubsonicHz.load(std::memory_order_relaxed);
+        shaperConfig.leftSubsonicOrder = mSpeakerLeftSubsonicOrder.load(std::memory_order_relaxed);
+        shaperConfig.leftBassCeil = mSpeakerLeftBassCeil.load(std::memory_order_relaxed);
+        shaperConfig.leftPeakCeil = mSpeakerLeftPeakCeil.load(std::memory_order_relaxed);
+        shaperConfig.bassCeil = mSpeakerBassCeil.load(std::memory_order_relaxed);
+        shaperConfig.bassSplitHz = mSpeakerBassSplitHz.load(std::memory_order_relaxed);
+        shaperConfig.peakCeil = mSpeakerPeakCeil.load(std::memory_order_relaxed);
+        shaperConfig.rmsCeil = mSpeakerRmsCeil.load(std::memory_order_relaxed);
+    }
+    setSpeakerShaperParams(shaperSliderAmpl, shaperConfig);
 
     return mixerStatus;
 }

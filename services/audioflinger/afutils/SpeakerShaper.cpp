@@ -1,0 +1,1011 @@
+/*
+ * Copyright (C) 2026 The LineageOS Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "SpeakerShaper.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace android {
+
+namespace {
+
+constexpr double kButterworthQ = 0.7071067811865475; // 1 / sqrt(2)
+constexpr double kPi = 3.14159265358979323846;
+constexpr double kLeftLoudShelfRatio = 1.30;
+constexpr double kRightLoudShelfRatio = 1.40;
+
+bool differs(float a, float b) {
+    return std::fabs(a - b) > 1e-4f;
+}
+
+double anchoredShelfFc(double fCornerHz, double shelfGainDb) {
+    // Shift RBJ midpoint upward so shelf attenuation at fCornerHz stays minimal
+    // regardless of total shelf depth.
+    if (shelfGainDb >= -0.05) {
+        return fCornerHz;
+    }
+    const double sqrtA = std::pow(10.0, shelfGainDb / 80.0);
+    return fCornerHz / std::max(1e-3, sqrtA);
+}
+
+double cubicTruePeak4x(double y0, double y1, double y2, double y3) {
+    double maxAbs = std::max(std::fabs(y1), std::fabs(y2));
+    for (int k = 1; k <= 3; ++k) {
+        const double t = 0.25 * static_cast<double>(k);
+        const double a = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
+        const double b = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+        const double c = -0.5 * y0 + 0.5 * y2;
+        const double v = std::fabs(((a * t + b) * t + c) * t + y1);
+        maxAbs = std::max(maxAbs, v);
+    }
+    return maxAbs;
+}
+
+} // namespace
+
+void SpeakerShaper::BiquadStage::setIdentity() {
+    b0 = 1.0;
+    b1 = 0.0;
+    b2 = 0.0;
+    a1 = 0.0;
+    a2 = 0.0;
+}
+
+void SpeakerShaper::BiquadStage::configureHighPass(double fcHz, double q, double sampleRate) {
+    if (fcHz <= 0.0 || q <= 0.0 || sampleRate <= 0.0) {
+        setIdentity();
+        return;
+    }
+
+    const double clampedFc = std::clamp(fcHz, 5.0, 0.45 * sampleRate);
+    const double w0 = (2.0 * kPi * clampedFc) / sampleRate;
+    const double cw = std::cos(w0);
+    const double sw = std::sin(w0);
+    const double alpha = sw / (2.0 * q);
+
+    const double nb0 = 0.5 * (1.0 + cw);
+    const double nb1 = -(1.0 + cw);
+    const double nb2 = 0.5 * (1.0 + cw);
+    const double a0 = 1.0 + alpha;
+    const double na1 = -2.0 * cw;
+    const double na2 = 1.0 - alpha;
+
+    b0 = nb0 / a0;
+    b1 = nb1 / a0;
+    b2 = nb2 / a0;
+    a1 = na1 / a0;
+    a2 = na2 / a0;
+}
+
+void SpeakerShaper::BiquadStage::configureHighShelf(double fcHz, double gainDb,
+                                                    double q, double sampleRate) {
+    if (gainDb >= -1e-4 || fcHz <= 0.0 || q <= 0.0 || sampleRate <= 0.0) {
+        setIdentity();
+        return;
+    }
+
+    const double clampedFc = std::clamp(fcHz, 5.0, 0.45 * sampleRate);
+    const double A = std::pow(10.0, gainDb / 40.0);
+    const double w0 = (2.0 * kPi * clampedFc) / sampleRate;
+    const double cw = std::cos(w0);
+    const double sw = std::sin(w0);
+    const double alpha = sw / (2.0 * q);
+    const double sa = 2.0 * std::sqrt(A) * alpha;
+
+    const double nb0 = A * ((A + 1.0) + (A - 1.0) * cw + sa);
+    const double nb1 = -2.0 * A * ((A - 1.0) + (A + 1.0) * cw);
+    const double nb2 = A * ((A + 1.0) + (A - 1.0) * cw - sa);
+    const double a0 = (A + 1.0) - (A - 1.0) * cw + sa;
+    const double na1 = 2.0 * ((A - 1.0) - (A + 1.0) * cw);
+    const double na2 = (A + 1.0) - (A - 1.0) * cw - sa;
+
+    b0 = nb0 / a0;
+    b1 = nb1 / a0;
+    b2 = nb2 / a0;
+    a1 = na1 / a0;
+    a2 = na2 / a0;
+}
+
+void SpeakerShaper::BiquadStage::configurePeaking(double fcHz, double gainDb,
+                                                  double q, double sampleRate) {
+    if (std::fabs(gainDb) < 1e-4 || fcHz <= 0.0 || q <= 0.0 || sampleRate <= 0.0) {
+        setIdentity();
+        return;
+    }
+
+    const double clampedFc = std::clamp(fcHz, 10.0, 0.45 * sampleRate);
+    const double A = std::pow(10.0, gainDb / 40.0);
+    const double w0 = (2.0 * kPi * clampedFc) / sampleRate;
+    const double cw = std::cos(w0);
+    const double alpha = std::sin(w0) / (2.0 * q);
+
+    const double nb0 = 1.0 + alpha * A;
+    const double nb1 = -2.0 * cw;
+    const double nb2 = 1.0 - alpha * A;
+    const double a0 = 1.0 + alpha / A;
+    const double na1 = -2.0 * cw;
+    const double na2 = 1.0 - alpha / A;
+
+    b0 = nb0 / a0;
+    b1 = nb1 / a0;
+    b2 = nb2 / a0;
+    a1 = na1 / a0;
+    a2 = na2 / a0;
+}
+
+void SpeakerShaper::BiquadStage::resetState() {
+    x1 = 0.0;
+    x2 = 0.0;
+    y1 = 0.0;
+    y2 = 0.0;
+}
+
+double SpeakerShaper::BiquadStage::process(double in) {
+    const double out = b0 * in + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+    x2 = x1;
+    x1 = in;
+    y2 = y1;
+    y1 = out;
+    return out;
+}
+
+void SpeakerShaper::FilterChain::reset() {
+    for (size_t i = 0; i < kMaxStages; ++i) {
+        stages[i].setIdentity();
+        stages[i].resetState();
+    }
+    numStages = 0;
+    preGain = 1.0;
+    hasSubsonic = false;
+    bypass = true;
+}
+
+void SpeakerShaper::FilterChain::resetState() {
+    for (size_t i = 0; i < kMaxStages; ++i) {
+        stages[i].resetState();
+    }
+}
+
+void SpeakerShaper::FilterChain::copyStateFrom(const FilterChain& other) {
+    const size_t shared = std::min(numStages, other.numStages);
+    for (size_t i = 0; i < shared; ++i) {
+        stages[i].x1 = other.stages[i].x1;
+        stages[i].x2 = other.stages[i].x2;
+        stages[i].y1 = other.stages[i].y1;
+        stages[i].y2 = other.stages[i].y2;
+    }
+    for (size_t i = shared; i < kMaxStages; ++i) {
+        stages[i].resetState();
+    }
+}
+
+size_t SpeakerShaper::FilterChain::configureSubsonic(double fcHz, int32_t order,
+                                                     double sampleRate) {
+    if (fcHz <= 0.0 || sampleRate <= 0.0) {
+        hasSubsonic = false;
+        return 0;
+    }
+    const size_t count = (order >= 4) ? 2 : 1;
+    for (size_t i = 0; i < count; ++i) {
+        stages[i].configureHighPass(fcHz, kButterworthQ, sampleRate);
+    }
+    hasSubsonic = true;
+    numStages = std::max(numStages, count);
+    bypass = false;
+    return count;
+}
+
+void SpeakerShaper::FilterChain::configureAnchoredDualShelf(size_t startIdx, double fCornerHz,
+                                                            double totalDropDb, double stageRatio,
+                                                            double sampleRate) {
+    if (totalDropDb >= -1e-3 || startIdx + 1 >= kMaxStages) {
+        return;
+    }
+    const double halfDropDb = 0.5 * totalDropDb;
+    const double fc = anchoredShelfFc(fCornerHz, halfDropDb);
+    stages[startIdx].configureHighShelf(fc, halfDropDb, kButterworthQ, sampleRate);
+    stages[startIdx + 1].configureHighShelf(fc * stageRatio, halfDropDb, kButterworthQ, sampleRate);
+    numStages = std::max(numStages, startIdx + 2);
+}
+
+void SpeakerShaper::FilterChain::appendPeaking(double fcHz, double gainDb,
+                                               double q, double sampleRate) {
+    if (std::fabs(gainDb) < 1e-4 || numStages >= kMaxStages) {
+        return;
+    }
+    stages[numStages].configurePeaking(fcHz, gainDb, q, sampleRate);
+    ++numStages;
+    bypass = false;
+}
+
+double SpeakerShaper::FilterChain::process(double in) {
+    double out = in * preGain;
+    for (size_t i = 0; i < numStages; ++i) {
+        out = stages[i].process(out);
+    }
+    return out;
+}
+
+void SpeakerShaper::ChannelGuard::resetWindow(size_t m2, size_t rWin) {
+    activeM2 = std::clamp<size_t>(m2, 1, kMaxBoxcar);
+    box1.fill(1.0);
+    box2.fill(1.0);
+    box1Pos = 0;
+    box2Pos = 0;
+    sum1 = static_cast<double>(activeM2);
+    sum2 = static_cast<double>(activeM2);
+    rmsWin = std::clamp<size_t>(rWin, 1, kMaxRmsWindow);
+    rmsBuf.fill(0.0);
+    rmsPos = 0;
+    rmsSqSum = 0.0;
+    sampleIdx = 0;
+    qHead = 0;
+    qTail = 0;
+    relEnv = 1.0;
+}
+
+void SpeakerShaper::ChannelGuard::reset() {
+    ring.fill(0.0f);
+    qIdx.fill(0);
+    qVal.fill(1.0);
+    pos = 0;
+    h0 = 0.0;
+    h1 = 0.0;
+    h2 = 0.0;
+    configuredLa = 0;
+    resetWindow(1, 1);
+}
+
+float SpeakerShaper::ChannelGuard::process(float sample, size_t laFrames, double ceiling,
+                                           double rmsCeiling, double relCoef, bool truePeak) {
+    if (laFrames == 0 || laFrames > kMaxLookahead) {
+        return sample;
+    }
+    const size_t m1 = truePeak ? laFrames : (laFrames + 1);
+    const size_t m2 = truePeak ? std::max<size_t>(1, laFrames / 2) : ((laFrames / 2) + 1);
+    const size_t rWin = std::clamp<size_t>(laFrames * 2, 1, kMaxRmsWindow);
+    if (configuredLa != laFrames || activeM2 != m2 || rmsWin != rWin) {
+        resetWindow(m2, rWin);
+        configuredLa = laFrames;
+    }
+
+    const double in = static_cast<double>(sample);
+    double peakEst = std::fabs(in);
+    if (truePeak && laFrames >= 4) {
+        const double tp = cubicTruePeak4x(h0, h1, h2, in);
+        peakEst = std::max(tp, std::fabs(h2));
+        h0 = h1;
+        h1 = h2;
+        h2 = in;
+    }
+
+    double g = (ceiling > 0.0 && peakEst > ceiling) ? (ceiling / peakEst) : 1.0;
+    if (rmsCeiling > 0.0) {
+        const double sq = in * in;
+        const double oldSq = rmsBuf[rmsPos];
+        rmsBuf[rmsPos] = sq;
+        rmsPos = (rmsPos + 1) % rmsWin;
+        if (rmsPos == 0) {
+            double acc = 0.0;
+            for (size_t i = 0; i < rmsWin; ++i) {
+                acc += rmsBuf[i];
+            }
+            rmsSqSum = acc;
+        } else {
+            rmsSqSum = std::max(0.0, rmsSqSum + sq - oldSq);
+        }
+        const double rms = std::sqrt(rmsSqSum / static_cast<double>(rmsWin));
+        if (rms > rmsCeiling) {
+            const double gRms = rmsCeiling / rms;
+            if (gRms < g) {
+                g = gRms;
+            }
+        }
+    }
+    if (relCoef > 0.0) {
+        relEnv = (g < relEnv) ? g : (relCoef * relEnv + (1.0 - relCoef) * g);
+        if (relEnv < g) {
+            g = relEnv;
+        }
+    }
+
+    // Evict expired minima before pushing so the circular queue never aliases qHead == qTail.
+    while (qHead != qTail && qIdx[qHead] + m1 <= sampleIdx) {
+        qHead = (qHead + 1) % kMaxQueue;
+    }
+    while (qHead != qTail) {
+        const size_t back = (qTail == 0) ? (kMaxQueue - 1) : (qTail - 1);
+        if (qVal[back] >= g) {
+            qTail = back;
+        } else {
+            break;
+        }
+    }
+    qIdx[qTail] = sampleIdx;
+    qVal[qTail] = g;
+    qTail = (qTail + 1) % kMaxQueue;
+    const double minGain = qVal[qHead];
+    ++sampleIdx;
+
+    // 2x boxcar produces an S-curve transition; periodic recompute avoids FP sum drift.
+    const double old1 = box1[box1Pos];
+    box1[box1Pos] = minGain;
+    box1Pos = (box1Pos + 1) % activeM2;
+    if (box1Pos == 0) {
+        double acc = 0.0;
+        for (size_t i = 0; i < activeM2; ++i) {
+            acc += box1[i];
+        }
+        sum1 = acc;
+    } else {
+        sum1 += minGain - old1;
+    }
+    const double avg1 = sum1 / static_cast<double>(activeM2);
+
+    const double old2 = box2[box2Pos];
+    box2[box2Pos] = avg1;
+    box2Pos = (box2Pos + 1) % activeM2;
+    if (box2Pos == 0) {
+        double acc = 0.0;
+        for (size_t i = 0; i < activeM2; ++i) {
+            acc += box2[i];
+        }
+        sum2 = acc;
+    } else {
+        sum2 += avg1 - old2;
+    }
+    double gain = std::clamp(sum2 / static_cast<double>(activeM2), 0.0, 1.0);
+
+    const float pop = ring[pos];
+    ring[pos] = sample;
+    pos = (pos + 1) % laFrames;
+
+    const double aPop = std::fabs(static_cast<double>(pop));
+    if (ceiling > 0.0 && aPop * gain > ceiling) {
+        gain = ceiling / aPop;
+    }
+    return static_cast<float>(static_cast<double>(pop) * gain);
+}
+
+void SpeakerShaper::DelayLine::reset() {
+    ring.fill(0.0f);
+    pos = 0;
+}
+
+float SpeakerShaper::DelayLine::process(float sample, size_t delayFrames) {
+    if (delayFrames == 0 || delayFrames > ChannelGuard::kMaxLookahead) {
+        return sample;
+    }
+    const float pop = ring[pos];
+    ring[pos] = sample;
+    pos = (pos + 1) % delayFrames;
+    return pop;
+}
+
+void SpeakerShaper::LinkwitzRileySplit::resetState() {
+    s1 = 0.0;
+    s2 = 0.0;
+}
+
+void SpeakerShaper::LinkwitzRileySplit::configure(double fcHz, double sampleRate) {
+    if (fcHz <= 0.0 || sampleRate <= 0.0) {
+        gain = 0.0;
+        return;
+    }
+    const double clampedFc = std::clamp(fcHz, 20.0, 0.45 * sampleRate);
+    const double t = std::tan((kPi * clampedFc) / sampleRate);
+    gain = t / (1.0 + t);
+}
+
+void SpeakerShaper::LinkwitzRileySplit::split(double in, double& lowOut, double& highOut) {
+    const double v1 = (in - s1) * gain;
+    const double lp1 = v1 + s1;
+    s1 = lp1 + v1;
+    const double v2 = (lp1 - s2) * gain;
+    const double lp2 = v2 + s2;
+    s2 = lp2 + v2;
+    // Maintain identical all-pass sum (2 * lp1 - in) so L/R channels stay phase-aligned.
+    lowOut = lp2;
+    highOut = (2.0 * lp1 - in) - lp2;
+}
+
+void SpeakerShaper::ChannelLimiter::reset(bool full) {
+    bassSplit.resetState();
+    if (full) {
+        bassGuard.reset();
+        highDelay.reset();
+        totalGuard.reset();
+        peakDelay.reset();
+    }
+}
+
+void SpeakerShaper::ChannelLimiter::configureSplit(double fcHz, double sampleRate) {
+    bassSplit.configure(fcHz, sampleRate);
+}
+
+float SpeakerShaper::ChannelLimiter::process(float sample, size_t laFrames,
+                                             double bassCeil, bool alignBass,
+                                             double peakCeil, double rmsCeil, bool alignPeak,
+                                             double bassRelCoef, double guardRelCoef) {
+    float cur = sample;
+    if (bassCeil > 0.0) {
+        double low = 0.0;
+        double high = 0.0;
+        bassSplit.split(static_cast<double>(sample), low, high);
+        const float guardedLow = bassGuard.process(
+                static_cast<float>(low), laFrames, bassCeil, 0.0, bassRelCoef, false);
+        const float delayedHigh = highDelay.process(static_cast<float>(high), laFrames);
+        cur = guardedLow + delayedHigh;
+    } else if (alignBass) {
+        // Keep the opposite channel phase-matched to the 1st-order all-pass crossover sum.
+        double low = 0.0;
+        double high = 0.0;
+        bassSplit.split(static_cast<double>(sample), low, high);
+        cur = highDelay.process(static_cast<float>(low + high), laFrames);
+    }
+
+    if (peakCeil > 0.0 || rmsCeil > 0.0) {
+        cur = totalGuard.process(cur, laFrames, peakCeil, rmsCeil, guardRelCoef, true);
+    } else if (alignPeak) {
+        cur = peakDelay.process(cur, laFrames);
+    }
+    return cur;
+}
+
+void SpeakerShaper::setParams(float sliderAmpl, const Config& config) {
+    const float clampedHighDb = std::min(std::min(0.0f, config.midCapDb), config.highCapDb);
+    const bool hasCap = config.multibandCap && (clampedHighDb < 0.0f);
+    const bool hasSubsonic = (config.subsonicHz > 0.0f) || (config.leftSubsonicHz > 0.0f);
+    const int32_t normOrder = (config.subsonicOrder >= 4) ? 4 : 2;
+    const int32_t normLeftOrder = (config.leftSubsonicOrder >= 4) ? 4 : 2;
+    const float clampedLeftBass =
+            (config.leftBassCeil > 0.0f) ? std::min(1.0f, config.leftBassCeil) : 0.0f;
+    const float clampedLeftPeak =
+            (config.leftPeakCeil > 0.0f) ? std::min(1.0f, config.leftPeakCeil) : 0.0f;
+    const float clampedBassCeil = (config.bassCeil > 0.0f) ? std::min(1.0f, config.bassCeil) : 0.0f;
+    const float clampedBassSplitHz =
+            (config.bassSplitHz > 0.0f) ? std::clamp(config.bassSplitHz, 40.0f, 500.0f) : 160.0f;
+    const float clampedCeil = (config.peakCeil > 0.0f) ? std::min(1.0f, config.peakCeil) : 0.0f;
+    const float clampedRmsCeil = (config.rmsCeil > 0.0f) ? std::min(1.0f, config.rmsCeil) : 0.0f;
+    const float clampedDipDb = std::min(0.0f, config.loudnessLowVolDipDb);
+    const float clampedDipQ = (config.loudnessLowVolDipQ > 0.1f) ? config.loudnessLowVolDipQ : 1.8f;
+    const bool fastBypass = (sliderAmpl < 0.0f) ||
+            (!hasCap && !config.loudnessEnabled && !hasSubsonic &&
+             clampedLeftBass <= 0.0f && clampedLeftPeak <= 0.0f &&
+             clampedBassCeil <= 0.0f && clampedCeil <= 0.0f && clampedRmsCeil <= 0.0f);
+
+    if (fastBypass && mCtrlFastBypass.load(std::memory_order_relaxed) &&
+            !differs(sliderAmpl, mCtrlSliderAmpl.load(std::memory_order_relaxed))) {
+        return;
+    }
+
+    const bool changed =
+            fastBypass != mCtrlFastBypass.load(std::memory_order_relaxed) ||
+            differs(sliderAmpl, mCtrlSliderAmpl.load(std::memory_order_relaxed)) ||
+            hasCap != mCtrlMultibandCap.load(std::memory_order_relaxed) ||
+            differs(config.midCapDb, mCtrlMidCapDb.load(std::memory_order_relaxed)) ||
+            differs(config.highCapDb, mCtrlHighCapDb.load(std::memory_order_relaxed)) ||
+            differs(config.fc1BaseHz, mCtrlFc1BaseHz.load(std::memory_order_relaxed)) ||
+            differs(config.fc2BaseHz, mCtrlFc2BaseHz.load(std::memory_order_relaxed)) ||
+            differs(config.fc2Q, mCtrlFc2Q.load(std::memory_order_relaxed)) ||
+            config.loudnessEnabled != mCtrlLoudnessEnabled.load(std::memory_order_relaxed) ||
+            differs(config.loudnessBassCapDb,
+                    mCtrlLoudnessBassCapDb.load(std::memory_order_relaxed)) ||
+            differs(config.loudnessFcHighHz,
+                    mCtrlLoudnessFcHighHz.load(std::memory_order_relaxed)) ||
+            differs(config.loudnessFcLowHz,
+                    mCtrlLoudnessFcLowHz.load(std::memory_order_relaxed)) ||
+            differs(config.loudnessRefDb, mCtrlLoudnessRefDb.load(std::memory_order_relaxed)) ||
+            differs(config.loudnessLowVolDipHz,
+                    mCtrlLoudnessLowVolDipHz.load(std::memory_order_relaxed)) ||
+            differs(clampedDipDb, mCtrlLoudnessLowVolDipDb.load(std::memory_order_relaxed)) ||
+            differs(clampedDipQ, mCtrlLoudnessLowVolDipQ.load(std::memory_order_relaxed)) ||
+            differs(config.loudnessLowVolDipStartDb,
+                    mCtrlLoudnessLowVolDipStartDb.load(std::memory_order_relaxed)) ||
+            differs(config.loudnessLowVolDipFullDb,
+                    mCtrlLoudnessLowVolDipFullDb.load(std::memory_order_relaxed)) ||
+            differs(config.subsonicHz, mCtrlSubsonicHz.load(std::memory_order_relaxed)) ||
+            normOrder != mCtrlSubsonicOrder.load(std::memory_order_relaxed) ||
+            differs(config.leftSubsonicHz, mCtrlLeftSubsonicHz.load(std::memory_order_relaxed)) ||
+            normLeftOrder != mCtrlLeftSubsonicOrder.load(std::memory_order_relaxed) ||
+            differs(clampedLeftBass, mCtrlLeftBassCeil.load(std::memory_order_relaxed)) ||
+            differs(clampedLeftPeak, mCtrlLeftPeakCeil.load(std::memory_order_relaxed)) ||
+            differs(clampedBassCeil, mCtrlBassCeil.load(std::memory_order_relaxed)) ||
+            differs(clampedBassSplitHz, mCtrlBassSplitHz.load(std::memory_order_relaxed)) ||
+            differs(clampedCeil, mCtrlPeakCeil.load(std::memory_order_relaxed)) ||
+            differs(clampedRmsCeil, mCtrlRmsCeil.load(std::memory_order_relaxed));
+
+    if (!changed) {
+        return;
+    }
+
+    mCtrlFastBypass.store(fastBypass, std::memory_order_relaxed);
+    mCtrlSliderAmpl.store(sliderAmpl, std::memory_order_relaxed);
+    mCtrlMultibandCap.store(hasCap, std::memory_order_relaxed);
+    mCtrlMidCapDb.store(config.midCapDb, std::memory_order_relaxed);
+    mCtrlHighCapDb.store(config.highCapDb, std::memory_order_relaxed);
+    mCtrlFc1BaseHz.store(config.fc1BaseHz, std::memory_order_relaxed);
+    mCtrlFc2BaseHz.store(config.fc2BaseHz, std::memory_order_relaxed);
+    mCtrlFc2Q.store(config.fc2Q, std::memory_order_relaxed);
+    mCtrlLoudnessEnabled.store(config.loudnessEnabled, std::memory_order_relaxed);
+    mCtrlLoudnessBassCapDb.store(config.loudnessBassCapDb, std::memory_order_relaxed);
+    mCtrlLoudnessFcHighHz.store(config.loudnessFcHighHz, std::memory_order_relaxed);
+    mCtrlLoudnessFcLowHz.store(config.loudnessFcLowHz, std::memory_order_relaxed);
+    mCtrlLoudnessRefDb.store(config.loudnessRefDb, std::memory_order_relaxed);
+    mCtrlLoudnessLowVolDipHz.store(config.loudnessLowVolDipHz, std::memory_order_relaxed);
+    mCtrlLoudnessLowVolDipDb.store(clampedDipDb, std::memory_order_relaxed);
+    mCtrlLoudnessLowVolDipQ.store(clampedDipQ, std::memory_order_relaxed);
+    mCtrlLoudnessLowVolDipStartDb.store(config.loudnessLowVolDipStartDb, std::memory_order_relaxed);
+    mCtrlLoudnessLowVolDipFullDb.store(config.loudnessLowVolDipFullDb, std::memory_order_relaxed);
+    mCtrlSubsonicHz.store(std::max(0.0f, config.subsonicHz), std::memory_order_relaxed);
+    mCtrlSubsonicOrder.store(normOrder, std::memory_order_relaxed);
+    mCtrlLeftSubsonicHz.store(std::max(0.0f, config.leftSubsonicHz), std::memory_order_relaxed);
+    mCtrlLeftSubsonicOrder.store(normLeftOrder, std::memory_order_relaxed);
+    mCtrlLeftBassCeil.store(clampedLeftBass, std::memory_order_relaxed);
+    mCtrlLeftPeakCeil.store(clampedLeftPeak, std::memory_order_relaxed);
+    mCtrlBassCeil.store(clampedBassCeil, std::memory_order_relaxed);
+    mCtrlBassSplitHz.store(clampedBassSplitHz, std::memory_order_relaxed);
+    mCtrlPeakCeil.store(clampedCeil, std::memory_order_relaxed);
+    mCtrlRmsCeil.store(clampedRmsCeil, std::memory_order_relaxed);
+    mCtrlSeq.fetch_add(1, std::memory_order_release);
+}
+
+void SpeakerShaper::reset() {
+    mResetRequested.store(true, std::memory_order_release);
+}
+
+void SpeakerShaper::reconfigure(const ControlSnapshot& ctrl, uint32_t sampleRate) {
+    const float clampedMidDb = std::min(0.0f, ctrl.config.midCapDb);
+    const float clampedHighDb = std::min(clampedMidDb, ctrl.config.highCapDb);
+    const float clampedAmpl = std::min(1.0f, ctrl.sliderAmpl);
+    const float sliderDb = (clampedAmpl <= 1e-6f) ? -120.0f : (20.0f * std::log10(clampedAmpl));
+    const double q2 =
+            (ctrl.config.fc2Q > 0.1f) ? static_cast<double>(ctrl.config.fc2Q) : kButterworthQ;
+    const double sr = static_cast<double>(sampleRate);
+
+    FilterChain nextLeft;
+    FilterChain nextRight;
+    nextLeft.reset();
+    nextRight.reset();
+
+    bool nextUsedNorm = false;
+    double nextInvSlider = 1.0;
+
+    const bool activeStream = (ctrl.sliderAmpl >= 0.0f) && (clampedAmpl > 1e-6f);
+    const double subHz = static_cast<double>(ctrl.config.subsonicHz);
+    const int32_t subOrder = ctrl.config.subsonicOrder;
+    const double leftSubHz = (ctrl.config.leftSubsonicHz > 0.0f)
+            ? static_cast<double>(ctrl.config.leftSubsonicHz)
+            : subHz;
+    const int32_t leftSubOrder = (ctrl.config.leftSubsonicHz > 0.0f)
+            ? ctrl.config.leftSubsonicOrder
+            : subOrder;
+
+    if (activeStream && ctrl.config.loudnessEnabled) {
+        nextUsedNorm = true;
+        nextInvSlider = 1.0 / static_cast<double>(clampedAmpl);
+
+        const float bassCapDb = std::min(0.0f, ctrl.config.loudnessBassCapDb);
+        const float rightTargetBassDb = std::max(sliderDb, bassCapDb);
+        const double rightDropDb = static_cast<double>(sliderDb - rightTargetBassDb);
+
+        const double fcHigh = std::max(20.0, static_cast<double>(ctrl.config.loudnessFcHighHz));
+        const double fcLow =
+                std::clamp(static_cast<double>(ctrl.config.loudnessFcLowHz), 10.0, fcHigh);
+        const double refSpan = std::max(1.0, static_cast<double>(-ctrl.config.loudnessRefDb));
+        const double u = std::clamp(static_cast<double>(-sliderDb) / refSpan, 0.0, 1.0);
+        const double fCorner = fcHigh * std::pow(fcLow / fcHigh, u);
+
+        auto configureLoud = [&](FilterChain& chain, double sHz, int32_t sOrd) {
+            const size_t subCount = chain.configureSubsonic(sHz, sOrd, sr);
+            if (rightDropDb < -1e-3) {
+                chain.bypass = false;
+                chain.preGain = std::pow(10.0, static_cast<double>(rightTargetBassDb) / 20.0);
+                chain.configureAnchoredDualShelf(subCount, fCorner, rightDropDb,
+                                                 kRightLoudShelfRatio, sr);
+            }
+        };
+        configureLoud(nextRight, subHz, subOrder);
+
+        if (ctrl.config.multibandCap) {
+            const size_t leftIdx = nextLeft.configureSubsonic(leftSubHz, leftSubOrder, sr);
+            nextLeft.bypass = false;
+            nextLeft.preGain = 1.0;
+            nextLeft.stages[leftIdx].configureHighShelf(ctrl.config.fc1BaseHz, clampedMidDb,
+                                                        kButterworthQ, sr);
+            nextLeft.stages[leftIdx + 1].configureHighShelf(ctrl.config.fc2BaseHz,
+                                                            clampedHighDb - clampedMidDb, q2, sr);
+            nextLeft.numStages = leftIdx + 2;
+
+            const double extraDropDb = std::min(0.0, static_cast<double>(sliderDb - clampedHighDb));
+            if (extraDropDb < -1e-3) {
+                nextLeft.configureAnchoredDualShelf(leftIdx + 2, fCorner * kLeftLoudShelfRatio,
+                                                    extraDropDb, kLeftLoudShelfRatio, sr);
+            }
+        } else {
+            configureLoud(nextLeft, leftSubHz, leftSubOrder);
+        }
+
+        // Targeted peaking trim active only below loudnessLowVolDipStartDb (e.g. step 1/15).
+        if (ctrl.config.loudnessLowVolDipDb < -1e-3f &&
+                ctrl.config.loudnessLowVolDipHz > 0.0f) {
+            const double startDb = static_cast<double>(ctrl.config.loudnessLowVolDipStartDb);
+            const double fullDb = std::min(
+                    startDb - 0.5, static_cast<double>(ctrl.config.loudnessLowVolDipFullDb));
+            const double w = std::clamp((startDb - static_cast<double>(sliderDb)) /
+                    (startDb - fullDb), 0.0, 1.0);
+            const double dipDb = static_cast<double>(ctrl.config.loudnessLowVolDipDb) * w;
+            if (dipDb < -1e-3) {
+                const double dipHz = static_cast<double>(ctrl.config.loudnessLowVolDipHz);
+                const double dipQ = (ctrl.config.loudnessLowVolDipQ > 0.1f)
+                        ? static_cast<double>(ctrl.config.loudnessLowVolDipQ) : 1.8;
+                nextRight.appendPeaking(dipHz, dipDb, dipQ, sr);
+                nextLeft.appendPeaking(dipHz, dipDb, dipQ, sr);
+            }
+        }
+    } else if (activeStream) {
+        nextRight.configureSubsonic(subHz, subOrder, sr);
+        const size_t leftIdx = nextLeft.configureSubsonic(leftSubHz, leftSubOrder, sr);
+        if (ctrl.config.multibandCap && (sliderDb > clampedHighDb)) {
+            const float midTargetDb = std::min(sliderDb, clampedMidDb);
+            const float highTargetDb = std::min(sliderDb, clampedHighDb);
+            const float g1Db = midTargetDb - sliderDb;
+            const float g2Db = highTargetDb - midTargetDb;
+
+            const float u1 = (clampedMidDb < -0.1f)
+                    ? std::clamp(sliderDb / clampedMidDb, 0.0f, 1.0f)
+                    : 0.0f;
+            const double fc1 = static_cast<double>(ctrl.config.fc1BaseHz) * std::pow(2.25, u1);
+
+            const float range2 = clampedHighDb - clampedMidDb;
+            const float u2 = (range2 < -0.1f)
+                    ? std::clamp((sliderDb - clampedMidDb) / range2, 0.0f, 1.0f)
+                    : 0.0f;
+            const double fc2 = static_cast<double>(ctrl.config.fc2BaseHz) * std::pow(1.25, u2);
+
+            nextLeft.bypass = false;
+            nextLeft.preGain = 1.0;
+            nextLeft.stages[leftIdx].configureHighShelf(fc1, g1Db, kButterworthQ, sr);
+            nextLeft.stages[leftIdx + 1].configureHighShelf(fc2, g2Db, q2, sr);
+            nextLeft.numStages = leftIdx + 2;
+        }
+    }
+
+    const double targetLeftBassCeil = (activeStream && ctrl.config.leftBassCeil > 0.0f)
+            ? std::clamp(static_cast<double>(ctrl.config.leftBassCeil), 0.05, 1.0)
+            : 0.0;
+    const double targetBassCeil = (activeStream && ctrl.config.bassCeil > 0.0f)
+            ? std::clamp(static_cast<double>(ctrl.config.bassCeil), 0.05, 1.0)
+            : 0.0;
+    const double targetPeakCeil = (activeStream && ctrl.config.peakCeil > 0.0f)
+            ? std::clamp(static_cast<double>(ctrl.config.peakCeil), 0.05, 1.0)
+            : 0.0;
+    const double targetLeftPeakCeil = (activeStream && ctrl.config.leftPeakCeil > 0.0f)
+            ? std::clamp(static_cast<double>(ctrl.config.leftPeakCeil), 0.05, 1.0)
+            : targetPeakCeil;
+    const double targetRmsCeil = (activeStream && ctrl.config.rmsCeil > 0.0f)
+            ? std::clamp(static_cast<double>(ctrl.config.rmsCeil), 0.03, 1.0)
+            : 0.0;
+    const bool targetAnyBass = (targetLeftBassCeil > 0.0 || targetBassCeil > 0.0);
+    const bool targetAnyPeak = (targetLeftPeakCeil > 0.0 || targetPeakCeil > 0.0 || targetRmsCeil > 0.0);
+    const size_t targetLaFrames = (targetAnyBass || targetAnyPeak)
+            ? std::clamp<size_t>(sampleRate / 200, 16, ChannelGuard::kMaxLookahead)
+            : 0;
+
+    // Drain active limiter delay rings smoothly when turning off instead of snapping to 0.
+    const bool drainActiveLimiter = mInitialized && (sampleRate == mLastSampleRate) &&
+            (mGuardLaFrames > 0) && (targetLaFrames == 0);
+    const double nextLeftBassCeil = drainActiveLimiter ? mCurLeftBassCeil : targetLeftBassCeil;
+    const double nextBassCeil = drainActiveLimiter ? mCurBassCeil : targetBassCeil;
+    const double nextPeakCeil = drainActiveLimiter ? mCurPeakCeil : targetPeakCeil;
+    const double nextLeftPeakCeil = drainActiveLimiter ? mCurLeftPeakCeil : targetLeftPeakCeil;
+    const double nextRmsCeil = drainActiveLimiter ? mCurRmsCeil : targetRmsCeil;
+    const bool anyBass = (nextLeftBassCeil > 0.0 || nextBassCeil > 0.0);
+    const bool anyPeak = (nextLeftPeakCeil > 0.0 || nextPeakCeil > 0.0 || nextRmsCeil > 0.0);
+    const size_t nextLaFrames = drainActiveLimiter ? mGuardLaFrames : targetLaFrames;
+
+    const bool prevAnyBass = (mCurLeftBassCeil > 0.0 || mCurBassCeil > 0.0);
+    const bool prevAnyPeak = (mCurLeftPeakCeil > 0.0 || mCurPeakCeil > 0.0 || mCurRmsCeil > 0.0);
+    const bool guardStateChanged = (nextLaFrames != mGuardLaFrames) ||
+            (anyBass != prevAnyBass) || (anyPeak != prevAnyPeak) ||
+            (!mInitialized) || (sampleRate != mLastSampleRate);
+
+    if (!drainActiveLimiter) {
+        mLimiterLeft.configureSplit(static_cast<double>(ctrl.config.bassSplitHz), sr);
+        mLimiterRight.configureSplit(static_cast<double>(ctrl.config.bassSplitHz), sr);
+    }
+    if (guardStateChanged) {
+        mLimiterLeft.reset(true);
+        mLimiterRight.reset(true);
+    }
+
+    const bool needFade = mInitialized && (sampleRate == mLastSampleRate) &&
+            (!mCurBypassAll || !nextLeft.bypass || !nextRight.bypass);
+    const bool interruptedFade = needFade && (mFadeRemaining > 0);
+    if (interruptedFade) {
+        mPendingPreDeclick = true;
+    }
+    if (needFade) {
+        mPrevFadeInvSlider = mCurInvSlider;
+        mPrevLeft = mCurLeft;
+        mPrevRight = mCurRight;
+        mPrevUsedNorm = mCurUsedNorm;
+
+        auto syncDelayLines = [](const FilterChain& prev, bool prevNorm,
+                                 FilterChain& next, bool nextNorm) {
+            const bool sameDomain = (prevNorm == nextNorm) &&
+                    (prev.hasSubsonic == next.hasSubsonic) &&
+                    (std::fabs(prev.preGain - next.preGain) < 1e-4);
+            if (!prev.bypass && !next.bypass && sameDomain) {
+                next.copyStateFrom(prev);
+            } else {
+                next.resetState();
+            }
+        };
+        syncDelayLines(mPrevLeft, mPrevUsedNorm, nextLeft, nextUsedNorm);
+        syncDelayLines(mPrevRight, mPrevUsedNorm, nextRight, nextUsedNorm);
+
+        mFadeTotal = std::max<size_t>(1, sampleRate / 100); // 10 ms crossfade
+        mFadeRemaining = mFadeTotal;
+    } else {
+        mPrevLeft.reset();
+        mPrevRight.reset();
+        nextLeft.resetState();
+        nextRight.resetState();
+        mPrevUsedNorm = nextUsedNorm;
+        mPrevFadeInvSlider = 1.0;
+        mFadeRemaining = 0;
+        mFadeTotal = 1;
+        mPreDeclickRemaining = 0;
+        mPendingPreDeclick = false;
+        mLastPreLimL = 0.0;
+        mLastPreLimR = 0.0;
+        mPreDeclickL = 0.0;
+        mPreDeclickR = 0.0;
+        mInitialized = true;
+    }
+
+    if (drainActiveLimiter) {
+        if (mLimiterDrainRemaining == 0) {
+            // Drain FilterChain crossfade + limiter lookahead/LR2 tail, then crossfade to dry.
+            mLimiterDrainRemaining = 2 * mFadeTotal + 3 * mGuardLaFrames;
+        }
+    } else {
+        mLimiterDrainRemaining = 0;
+    }
+
+    const bool nextBypassAll = nextLeft.bypass && nextRight.bypass && !anyBass && !anyPeak &&
+            (mFadeRemaining == 0) && (mLimiterDrainRemaining == 0) &&
+            (mPreDeclickRemaining == 0) && !mPendingPreDeclick;
+
+    mCurLeft = nextLeft;
+    mCurRight = nextRight;
+    mCurBypassAll = nextBypassAll;
+    mCurUsedNorm = nextUsedNorm;
+    mCurInvSlider = nextInvSlider;
+    mCurLeftBassCeil = nextLeftBassCeil;
+    mCurLeftPeakCeil = nextLeftPeakCeil;
+    mCurBassCeil = nextBassCeil;
+    mCurPeakCeil = nextPeakCeil;
+    mCurRmsCeil = nextRmsCeil;
+    mGuardLaFrames = nextLaFrames;
+    mBassRelCoef = std::exp(-1.0 / (0.006 * sr));
+    mGuardRelCoef = (nextRmsCeil > 0.0) ? mBassRelCoef : 0.0;
+    mLastSampleRate = sampleRate;
+}
+
+double SpeakerShaper::processChannel(double rawSample, double curIn, double prevIn,
+                                     FilterChain& prevChain, FilterChain& curChain,
+                                     bool isFading, double alpha) {
+    double curOut = curChain.bypass ? rawSample : curChain.process(curIn);
+    if (isFading) {
+        const double prevOut = prevChain.bypass ? rawSample : prevChain.process(prevIn);
+        curOut = prevOut + alpha * (curOut - prevOut);
+    }
+    return curOut;
+}
+
+void SpeakerShaper::process(float* buffer, size_t frames,
+                            uint32_t channelCount, uint32_t sampleRate) {
+    if (buffer == nullptr || frames == 0 || channelCount < 2 || sampleRate == 0) {
+        return;
+    }
+
+    const uint32_t seq = mCtrlSeq.load(std::memory_order_acquire);
+    if (seq == mLastAppliedSeq && mCurBypassAll && mFadeRemaining == 0 &&
+            mLimiterDrainRemaining == 0 && mPreDeclickRemaining == 0 && !mPendingPreDeclick) {
+        return;
+    }
+
+    if (mResetRequested.load(std::memory_order_relaxed) &&
+            mResetRequested.exchange(false, std::memory_order_acquire)) {
+        mCurLeft.resetState();
+        mCurRight.resetState();
+        mPrevLeft.resetState();
+        mPrevRight.resetState();
+        mLimiterLeft.reset(true);
+        mLimiterRight.reset(true);
+        mFadeRemaining = 0;
+        mLimiterDrainRemaining = 0;
+        mPreDeclickRemaining = 0;
+        mPendingPreDeclick = false;
+        mLastPreLimL = 0.0;
+        mLastPreLimR = 0.0;
+        mPreDeclickL = 0.0;
+        mPreDeclickR = 0.0;
+        mPrevFadeInvSlider = 1.0;
+        mInitialized = false;
+    }
+
+    float rawSliderAmpl = mCtrlSliderAmpl.load(std::memory_order_relaxed);
+    if (!mInitialized || seq != mLastAppliedSeq || sampleRate != mLastSampleRate) {
+        ControlSnapshot snap;
+        snap.sliderAmpl = rawSliderAmpl;
+        snap.config.multibandCap = mCtrlMultibandCap.load(std::memory_order_relaxed);
+        snap.config.midCapDb = mCtrlMidCapDb.load(std::memory_order_relaxed);
+        snap.config.highCapDb = mCtrlHighCapDb.load(std::memory_order_relaxed);
+        snap.config.fc1BaseHz = mCtrlFc1BaseHz.load(std::memory_order_relaxed);
+        snap.config.fc2BaseHz = mCtrlFc2BaseHz.load(std::memory_order_relaxed);
+        snap.config.fc2Q = mCtrlFc2Q.load(std::memory_order_relaxed);
+        snap.config.loudnessEnabled = mCtrlLoudnessEnabled.load(std::memory_order_relaxed);
+        snap.config.loudnessBassCapDb = mCtrlLoudnessBassCapDb.load(std::memory_order_relaxed);
+        snap.config.loudnessFcHighHz = mCtrlLoudnessFcHighHz.load(std::memory_order_relaxed);
+        snap.config.loudnessFcLowHz = mCtrlLoudnessFcLowHz.load(std::memory_order_relaxed);
+        snap.config.loudnessRefDb = mCtrlLoudnessRefDb.load(std::memory_order_relaxed);
+        snap.config.loudnessLowVolDipHz =
+                mCtrlLoudnessLowVolDipHz.load(std::memory_order_relaxed);
+        snap.config.loudnessLowVolDipDb =
+                mCtrlLoudnessLowVolDipDb.load(std::memory_order_relaxed);
+        snap.config.loudnessLowVolDipQ =
+                mCtrlLoudnessLowVolDipQ.load(std::memory_order_relaxed);
+        snap.config.loudnessLowVolDipStartDb =
+                mCtrlLoudnessLowVolDipStartDb.load(std::memory_order_relaxed);
+        snap.config.loudnessLowVolDipFullDb =
+                mCtrlLoudnessLowVolDipFullDb.load(std::memory_order_relaxed);
+        snap.config.subsonicHz = mCtrlSubsonicHz.load(std::memory_order_relaxed);
+        snap.config.subsonicOrder = mCtrlSubsonicOrder.load(std::memory_order_relaxed);
+        snap.config.leftSubsonicHz = mCtrlLeftSubsonicHz.load(std::memory_order_relaxed);
+        snap.config.leftSubsonicOrder = mCtrlLeftSubsonicOrder.load(std::memory_order_relaxed);
+        snap.config.leftBassCeil = mCtrlLeftBassCeil.load(std::memory_order_relaxed);
+        snap.config.leftPeakCeil = mCtrlLeftPeakCeil.load(std::memory_order_relaxed);
+        snap.config.bassCeil = mCtrlBassCeil.load(std::memory_order_relaxed);
+        snap.config.bassSplitHz = mCtrlBassSplitHz.load(std::memory_order_relaxed);
+        snap.config.peakCeil = mCtrlPeakCeil.load(std::memory_order_relaxed);
+        snap.config.rmsCeil = mCtrlRmsCeil.load(std::memory_order_relaxed);
+
+        reconfigure(snap, sampleRate);
+        mLastAppliedSeq = seq;
+    }
+
+    if (mFadeRemaining == 0 && mLimiterDrainRemaining == 0 &&
+            mPreDeclickRemaining == 0 && !mPendingPreDeclick && mCurBypassAll) {
+        return;
+    }
+
+    double prevNormScale = 1.0;
+    if (mPrevUsedNorm) {
+        if (mCurUsedNorm) {
+            prevNormScale = mCurInvSlider;
+        } else {
+            // Keep previous loudness normalization scale continuous across the crossfade out.
+            prevNormScale = (rawSliderAmpl > 1e-6f)
+                    ? (1.0 / static_cast<double>(std::min(1.0f, rawSliderAmpl)))
+                    : mPrevFadeInvSlider;
+        }
+    }
+
+    bool alignBass = (mCurLeftBassCeil > 0.0 || mCurBassCeil > 0.0) && (mGuardLaFrames > 0);
+    bool alignPeak = (mCurLeftPeakCeil > 0.0 || mCurPeakCeil > 0.0 || mCurRmsCeil > 0.0) &&
+            (mGuardLaFrames > 0);
+    bool runLimiter = alignBass || alignPeak;
+    for (size_t i = 0; i < frames; ++i) {
+        float* const framePtr = &buffer[i * channelCount];
+        const bool isFading = (mFadeRemaining > 0);
+        const double alpha = isFading
+                ? (static_cast<double>(mFadeTotal - mFadeRemaining + 1) /
+                   static_cast<double>(mFadeTotal))
+                : 1.0;
+
+        const double rawL = static_cast<double>(framePtr[0]);
+        const double rawR = static_cast<double>(framePtr[1]);
+        const double curInL = mCurUsedNorm ? (rawL * mCurInvSlider) : rawL;
+        const double curInR = mCurUsedNorm ? (rawR * mCurInvSlider) : rawR;
+        const double prevInL = mPrevUsedNorm ? (rawL * prevNormScale) : rawL;
+        const double prevInR = mPrevUsedNorm ? (rawR * prevNormScale) : rawR;
+
+        float outL = framePtr[0];
+        float outR = framePtr[1];
+        if (!mCurLeft.bypass || (isFading && !mPrevLeft.bypass)) {
+            outL = static_cast<float>(processChannel(
+                    rawL, curInL, prevInL, mPrevLeft, mCurLeft, isFading, alpha));
+        }
+        if (!mCurRight.bypass || (isFading && !mPrevRight.bypass)) {
+            outR = static_cast<float>(processChannel(
+                    rawR, curInR, prevInR, mPrevRight, mCurRight, isFading, alpha));
+        }
+
+        if (mPendingPreDeclick) {
+            mPreDeclickL = mLastPreLimL - static_cast<double>(outL);
+            mPreDeclickR = mLastPreLimR - static_cast<double>(outR);
+            mPreDeclickTotal = std::max<size_t>(1, sampleRate / 100);
+            mPreDeclickRemaining = mPreDeclickTotal;
+            mPendingPreDeclick = false;
+        }
+        if (mPreDeclickRemaining > 0) {
+            const double w = static_cast<double>(mPreDeclickRemaining - 1) /
+                    static_cast<double>(mPreDeclickTotal);
+            outL = static_cast<float>(static_cast<double>(outL) + mPreDeclickL * w);
+            outR = static_cast<float>(static_cast<double>(outR) + mPreDeclickR * w);
+            --mPreDeclickRemaining;
+        }
+        mLastPreLimL = static_cast<double>(outL);
+        mLastPreLimR = static_cast<double>(outR);
+
+        if (runLimiter) {
+            const float dryL = outL;
+            const float dryR = outR;
+            outL = mLimiterLeft.process(outL, mGuardLaFrames, mCurLeftBassCeil, alignBass,
+                                        mCurLeftPeakCeil, 0.0, alignPeak,
+                                        mBassRelCoef, mGuardRelCoef);
+            outR = mLimiterRight.process(outR, mGuardLaFrames, mCurBassCeil, alignBass,
+                                         mCurPeakCeil, mCurRmsCeil, alignPeak,
+                                         mBassRelCoef, mGuardRelCoef);
+            if (mLimiterDrainRemaining > 0 && mLimiterDrainRemaining <= mFadeTotal) {
+                const double beta =
+                        static_cast<double>(mFadeTotal - mLimiterDrainRemaining + 1) /
+                        static_cast<double>(mFadeTotal);
+                outL = static_cast<float>(outL + beta * (dryL - outL));
+                outR = static_cast<float>(outR + beta * (dryR - outR));
+            }
+        }
+        framePtr[0] = outL;
+        framePtr[1] = outR;
+
+        if (isFading) {
+            --mFadeRemaining;
+            if (mFadeRemaining == 0 && mLimiterDrainRemaining == 0 &&
+                    mPreDeclickRemaining == 0 &&
+                    mCurLeft.bypass && mCurRight.bypass && !runLimiter) {
+                mCurBypassAll = true;
+                break;
+            }
+        }
+        if (mLimiterDrainRemaining > 0) {
+            --mLimiterDrainRemaining;
+            if (mLimiterDrainRemaining == 0) {
+                mLimiterLeft.reset(true);
+                mLimiterRight.reset(true);
+                mCurLeftBassCeil = 0.0;
+                mCurLeftPeakCeil = 0.0;
+                mCurBassCeil = 0.0;
+                mCurPeakCeil = 0.0;
+                mCurRmsCeil = 0.0;
+                mGuardLaFrames = 0;
+                alignBass = false;
+                alignPeak = false;
+                runLimiter = false;
+                if (mCurLeft.bypass && mCurRight.bypass &&
+                        mFadeRemaining == 0 && mPreDeclickRemaining == 0) {
+                    mCurBypassAll = true;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+} // namespace android

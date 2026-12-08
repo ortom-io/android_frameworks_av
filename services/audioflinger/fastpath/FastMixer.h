@@ -23,7 +23,7 @@
 #include "FastMixerState.h"
 #include "FastMixerDumpState.h"
 #include <afutils/NBAIO_Tee.h>
-#include <afutils/SpeakerLeftLimiter.h>
+#include <afutils/SpeakerShaper.h>
 
 namespace android {
 
@@ -46,8 +46,8 @@ public:
     virtual void setBoottimeOffset(int64_t boottimeOffset) {
         mBoottimeOffset.store(boottimeOffset); /* memory_order_seq_cst */
     }
-    void setSpeakerLeftLimiter(float sliderAmpl, const SpeakerLeftLimiter::Config& config) {
-        mSpeakerLeftLimiter.setParams(sliderAmpl, config);
+    void setSpeakerShaper(float sliderAmpl, const SpeakerShaper::Config& config) {
+        mSpeakerShaper.setParams(sliderAmpl, config);
     }
 private:
             FastMixerStateQueue mSQ;
@@ -104,7 +104,7 @@ private:
     int64_t         mNativeFramesWrittenButNotPresented = 0;
 
     audio_utils::Balance mBalance;
-    SpeakerLeftLimiter mSpeakerLeftLimiter;
+    SpeakerShaper mSpeakerShaper;
 
     // accessed without lock between multiple threads.
     std::atomic_bool mMasterMono{};
