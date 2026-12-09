@@ -255,6 +255,8 @@ void SpeakerShaper::ChannelGuard::resetWindow(size_t m2, size_t rWin) {
     qHead = 0;
     qTail = 0;
     relEnv = 1.0;
+    // Buffers and deque are already initialized to unity gain.
+    unityRun = kMaxLookahead + 3 * activeM2 + 2;
 }
 
 void SpeakerShaper::ChannelGuard::ensureWindow(size_t laFrames, bool truePeak) {
@@ -382,24 +384,29 @@ inline float SpeakerShaper::ChannelGuard::process(float sample, size_t laFrames,
     if (ceiling > 0.0 && aPop * gain > ceiling) [[unlikely]] {
         gain = ceiling / aPop;
     }
+    // Single-sample path (used only during brief transitions) conservatively clears unity state.
+    unityRun = 0;
     return static_cast<float>(static_cast<double>(pop) * gain);
 }
 
+template <bool kTruePeak, bool kUseRms, bool kUseRel>
 [[gnu::hot]] void SpeakerShaper::ChannelGuard::processBlock(
         float* __restrict__ channelPtr, size_t frames, size_t stride,
         size_t laFrames, double ceiling, double rmsCeiling,
-        double rmsCeilSq, double relCoef, bool truePeak) {
+        double rmsCeilSq, double relCoef) {
     // Non-escaping local copies enable SROA (keep hot state in CPU registers across the block).
-    const uint32_t m1 = static_cast<uint32_t>(truePeak ? laFrames : (laFrames + 1));
-    const bool useTruePeak = truePeak && (laFrames >= 4);
+    const uint32_t m1 = static_cast<uint32_t>(kTruePeak ? laFrames : (laFrames + 1));
+    const bool useTruePeak = kTruePeak && (laFrames >= 4);
     const bool usePeak = (ceiling > 0.0);
-    const bool useRms = (rmsCeiling > 0.0);
-    const bool useRel = (relCoef > 0.0);
+    // Catmull-Rom 4x cubic Lebesgue constant is 1.25 (at t=0.5), so if all 4 history
+    // samples are <= 0.8 * ceiling, the interpolated true-peak cannot exceed ceiling.
+    const double tpSkipThresh = 0.8 * ceiling;
     const double oneMinusRel = 1.0 - relCoef;
     const size_t lActiveM2 = activeM2;
     const double lInvActiveM2 = invActiveM2;
     const size_t lRmsWin = rmsWin;
     const double lInvRmsWin = invRmsWin;
+    const size_t unityThreshold = static_cast<size_t>(m1) + 2 * lActiveM2 + 1;
 
     float* __restrict__ const ringPtr = ring.data();
     uint32_t* __restrict__ const qIdxPtr = qIdx.data();
@@ -415,6 +422,7 @@ inline float SpeakerShaper::ChannelGuard::process(float sample, size_t laFrames,
     size_t lBox1Pos = box1Pos;
     size_t lBox2Pos = box2Pos;
     size_t lRmsPos = rmsPos;
+    size_t lUnityRun = unityRun;
     double lSum1 = sum1;
     double lSum2 = sum2;
     double lRmsSqSum = rmsSqSum;
@@ -422,22 +430,36 @@ inline float SpeakerShaper::ChannelGuard::process(float sample, size_t laFrames,
     double lH0 = h0;
     double lH1 = h1;
     double lH2 = h2;
+    double lAbsH0 = std::fabs(lH0);
+    double lAbsH1 = std::fabs(lH1);
+    double lAbsH2 = std::fabs(lH2);
 
     float* __restrict__ p = channelPtr;
     for (size_t i = 0; i < frames; ++i, p += stride) {
         const float sample = *p;
         const double in = static_cast<double>(sample);
-        double peakEst = std::fabs(in);
-        if (useTruePeak) {
-            const double tp = cubicTruePeak4x(lH0, lH1, lH2, in);
-            peakEst = std::max(tp, std::fabs(lH2));
-            lH0 = lH1;
-            lH1 = lH2;
-            lH2 = in;
+        const double absIn = std::fabs(in);
+        double peakEst = absIn;
+        if constexpr (kTruePeak) {
+            if (useTruePeak) {
+                const double winMax = std::max(std::max(lAbsH0, lAbsH1), std::max(lAbsH2, absIn));
+                if (usePeak && winMax > tpSkipThresh) [[unlikely]] {
+                    const double tp = cubicTruePeak4x(lH0, lH1, lH2, in);
+                    peakEst = std::max(tp, lAbsH2);
+                } else {
+                    peakEst = lAbsH2;
+                }
+                lH0 = lH1;
+                lH1 = lH2;
+                lH2 = in;
+                lAbsH0 = lAbsH1;
+                lAbsH1 = lAbsH2;
+                lAbsH2 = absIn;
+            }
         }
 
         double g = (usePeak && peakEst > ceiling) ? (ceiling / peakEst) : 1.0;
-        if (useRms) {
+        if constexpr (kUseRms) {
             const double sq = in * in;
             const double oldSq = rmsBufPtr[lRmsPos];
             rmsBufPtr[lRmsPos] = sq;
@@ -459,11 +481,39 @@ inline float SpeakerShaper::ChannelGuard::process(float sample, size_t laFrames,
                 }
             }
         }
-        if (useRel) {
-            lRelEnv = (g < lRelEnv) ? g : (relCoef * lRelEnv + oneMinusRel * g);
+        if constexpr (kUseRel) {
+            if (g < lRelEnv) {
+                lRelEnv = g;
+            } else if (lRelEnv < 1.0) {
+                lRelEnv = relCoef * lRelEnv + oneMinusRel * g;
+                if (lRelEnv > 1.0 - 1e-9 && g == 1.0) {
+                    lRelEnv = 1.0;
+                }
+            }
             if (lRelEnv < g) {
                 g = lRelEnv;
             }
+        }
+
+        if (g >= 1.0) {
+            if (lUnityRun >= unityThreshold) [[likely]] {
+                // Entire lookahead window and both boxcars are at exact unity gain:
+                // pure zero-overhead delay line pass without touching deque or boxcars.
+                const float pop = ringPtr[lPos];
+                ringPtr[lPos] = sample;
+                const size_t nextPos = lPos + 1;
+                lPos = (nextPos == laFrames) ? 0 : nextPos;
+                *p = pop;
+                continue;
+            }
+            ++lUnityRun;
+        } else {
+            if (lUnityRun >= unityThreshold) {
+                // Re-entering active limiting from unity: all prior deque entries were 1.0 >= g.
+                lQHead = 0;
+                lQTail = 0;
+            }
+            lUnityRun = 0;
         }
 
         while (lQHead != lQTail && static_cast<uint32_t>(lSampleIdx - qIdxPtr[lQHead]) >= m1) {
@@ -511,6 +561,17 @@ inline float SpeakerShaper::ChannelGuard::process(float sample, size_t laFrames,
         }
         double gain = std::clamp(lSum2 * lInvActiveM2, 0.0, 1.0);
 
+        if (lUnityRun == unityThreshold) [[unlikely]] {
+            // Re-canonicalize exact unity sums once upon settling back to unity.
+            box1.fill(1.0);
+            box2.fill(1.0);
+            lSum1 = static_cast<double>(lActiveM2);
+            lSum2 = static_cast<double>(lActiveM2);
+            lQHead = 0;
+            lQTail = 0;
+            gain = 1.0;
+        }
+
         const float pop = ringPtr[lPos];
         ringPtr[lPos] = sample;
         const size_t nextPos = lPos + 1;
@@ -530,6 +591,7 @@ inline float SpeakerShaper::ChannelGuard::process(float sample, size_t laFrames,
     box1Pos = lBox1Pos;
     box2Pos = lBox2Pos;
     rmsPos = lRmsPos;
+    unityRun = lUnityRun;
     sum1 = lSum1;
     sum2 = lSum2;
     rmsSqSum = lRmsSqSum;
@@ -651,31 +713,50 @@ inline float SpeakerShaper::ChannelLimiter::process(float sample, size_t laFrame
         double peakCeil, double rmsCeil, double rmsCeilSq, bool alignPeak,
         double bassRelCoef, double guardRelCoef) {
     if (bassCeil > 0.0) {
-        // Run split + bass guard + high delay in one L1D-hot pass; keep split/delay state in regs.
+        // Chunked LR2 split + contiguous bassGuard (full SROA & unity fast-path) + highDelay.
+        constexpr size_t kChunk = 256;
+        alignas(64) float lowBuf[kChunk];
         const double splitGain = bassSplit.gain;
         double s1 = bassSplit.s1;
         double s2 = bassSplit.s2;
         float* __restrict__ const hdRing = highDelay.ring.data();
         size_t hdPos = highDelay.pos;
 
-        float* __restrict__ p = channelPtr;
-        for (size_t i = 0; i < frames; ++i, p += stride) {
-            const double in = static_cast<double>(*p);
-            const double v1 = (in - s1) * splitGain;
-            const double lp1 = v1 + s1;
-            s1 = lp1 + v1;
-            const double v2 = (lp1 - s2) * splitGain;
-            const double lp2 = v2 + s2;
-            s2 = lp2 + v2;
-            const double high = (2.0 * lp1 - in) - lp2;
+        size_t offset = 0;
+        while (offset < frames) {
+            const size_t n = std::min(kChunk, frames - offset);
+            float* __restrict__ p = channelPtr + offset * stride;
+            for (size_t i = 0; i < n; ++i, p += stride) {
+                const double in = static_cast<double>(*p);
+                const double v1 = (in - s1) * splitGain;
+                const double lp1 = v1 + s1;
+                s1 = lp1 + v1;
+                const double v2 = (lp1 - s2) * splitGain;
+                const double lp2 = v2 + s2;
+                s2 = lp2 + v2;
+                const double high = (2.0 * lp1 - in) - lp2;
 
-            const float guardedLow = bassGuard.process(
-                    static_cast<float>(lp2), laFrames, bassCeil, 0.0, 0.0, bassRelCoef, false);
-            const float delayedHigh = hdRing[hdPos];
-            hdRing[hdPos] = static_cast<float>(high);
-            const size_t nextHdPos = hdPos + 1;
-            hdPos = (nextHdPos == laFrames) ? 0 : nextHdPos;
-            *p = guardedLow + delayedHigh;
+                lowBuf[i] = static_cast<float>(lp2);
+                const float delayedHigh = hdRing[hdPos];
+                hdRing[hdPos] = static_cast<float>(high);
+                const size_t nextHdPos = hdPos + 1;
+                hdPos = (nextHdPos == laFrames) ? 0 : nextHdPos;
+                *p = delayedHigh;
+            }
+
+            if (bassRelCoef > 0.0) {
+                bassGuard.processBlock<false, false, true>(
+                        lowBuf, n, 1, laFrames, bassCeil, 0.0, 0.0, bassRelCoef);
+            } else {
+                bassGuard.processBlock<false, false, false>(
+                        lowBuf, n, 1, laFrames, bassCeil, 0.0, 0.0, 0.0);
+            }
+
+            p = channelPtr + offset * stride;
+            for (size_t i = 0; i < n; ++i, p += stride) {
+                *p += lowBuf[i];
+            }
+            offset += n;
         }
         bassSplit.s1 = s1;
         bassSplit.s2 = s2;
@@ -710,8 +791,27 @@ inline float SpeakerShaper::ChannelLimiter::process(float sample, size_t laFrame
     }
 
     if (peakCeil > 0.0 || rmsCeil > 0.0) {
-        totalGuard.processBlock(channelPtr, frames, stride, laFrames,
-                                peakCeil, rmsCeil, rmsCeilSq, guardRelCoef, true);
+        if (rmsCeil > 0.0) {
+            if (guardRelCoef > 0.0) {
+                totalGuard.processBlock<true, true, true>(
+                        channelPtr, frames, stride, laFrames,
+                        peakCeil, rmsCeil, rmsCeilSq, guardRelCoef);
+            } else {
+                totalGuard.processBlock<true, true, false>(
+                        channelPtr, frames, stride, laFrames,
+                        peakCeil, rmsCeil, rmsCeilSq, 0.0);
+            }
+        } else {
+            if (guardRelCoef > 0.0) {
+                totalGuard.processBlock<true, false, true>(
+                        channelPtr, frames, stride, laFrames,
+                        peakCeil, 0.0, 0.0, guardRelCoef);
+            } else {
+                totalGuard.processBlock<true, false, false>(
+                        channelPtr, frames, stride, laFrames,
+                        peakCeil, 0.0, 0.0, 0.0);
+            }
+        }
     } else if (alignPeak) {
         peakDelay.processBlock(channelPtr, frames, stride, laFrames);
     }
@@ -1220,59 +1320,142 @@ void SpeakerShaper::process(float* __restrict__ buffer, size_t frames,
     const size_t stride = channelCount;
 
     if (!isTransitioning) [[likely]] {
-        // Steady-state hot path: process Left then Right in-place so each channel's
-        // FilterChain and ChannelLimiter stay hot in L1D with full register promotion.
-        const bool usedNorm = mCurUsedNorm;
-        const double invSlider = mCurInvSlider;
-        const size_t laFrames = mGuardLaFrames;
-        const double bassRel = mBassRelCoef;
-        const double guardRel = mGuardRelCoef;
+        // Steady-state hot path:
+        // 1) Filter L and R together in one interleaved pass so both independent biquad
+        //    recurrence chains execute in parallel (ILP / dual-FMA pipes).
+        const double inputScale = mCurUsedNorm ? mCurInvSlider : 1.0;
+        const bool runLeftFilter = !mCurLeft.bypass;
+        const bool runRightFilter = !mCurRight.bypass;
+        if (runLeftFilter && runRightFilter) [[likely]] {
+            // Stereo 2-lane SLP-vectorizable stage-outer pass: processes L and R shared
+            // biquad stages in parallel (ARM64 NEON fmla.2d / x86-64 SSE2 packed double)
+            // so both channels share one recurrence latency pipe in full 64-bit precision.
+            constexpr size_t kChunk = 256;
+            alignas(64) double work[kChunk][2];
+            const double scaleL = inputScale * mCurLeft.preGain;
+            const double scaleR = inputScale * mCurRight.preGain;
+            const size_t nL = mCurLeft.numStages;
+            const size_t nR = mCurRight.numStages;
+            const size_t nShared = std::min(nL, nR);
+            double lastL = mLastPreLimL;
+            double lastR = mLastPreLimR;
 
-        auto runSteadyChannel = [&](float* __restrict__ chPtr, FilterChain& chain,
-                                    ChannelLimiter& limiter, double bassCeil,
-                                    double peakCeil, double rmsCeil, double chRmsCeilSq,
-                                    double& lastPreLim) {
-            double chMaxIn = 0.0;
-            float* __restrict__ p = chPtr;
-            if (!chain.bypass) {
-                const double scale = usedNorm ? invSlider : 1.0;
-                double lastPre = lastPreLim;
-                for (size_t i = 0; i < frames; ++i, p += stride) {
-                    const double raw = static_cast<double>(*p);
-                    chMaxIn = std::max(chMaxIn, std::fabs(raw));
-                    const float filtered = static_cast<float>(chain.process(raw * scale));
-                    *p = filtered;
-                    lastPre = static_cast<double>(filtered);
+            size_t offset = 0;
+            while (offset < frames) {
+                const size_t n = std::min(kChunk, frames - offset);
+                float* __restrict__ p = buffer + offset * stride;
+                for (size_t i = 0; i < n; ++i, p += stride) {
+                    const double rawL = static_cast<double>(p[0]);
+                    const double rawR = static_cast<double>(p[1]);
+                    maxInAbs = std::max(maxInAbs, std::max(std::fabs(rawL), std::fabs(rawR)));
+                    work[i][0] = rawL * scaleL;
+                    work[i][1] = rawR * scaleR;
                 }
-                lastPreLim = lastPre;
-            } else {
-                for (size_t i = 0; i < frames; ++i, p += stride) {
-                    chMaxIn = std::max(chMaxIn, std::fabs(static_cast<double>(*p)));
+
+                for (size_t s = 0; s < nShared; ++s) {
+                    BiquadStage& sL = mCurLeft.stages[s];
+                    BiquadStage& sR = mCurRight.stages[s];
+                    const double b0L = sL.b0, b1L = sL.b1, b2L = sL.b2, a1L = sL.a1, a2L = sL.a2;
+                    const double b0R = sR.b0, b1R = sR.b1, b2R = sR.b2, a1R = sR.a1, a2R = sR.a2;
+                    double x1L = sL.x1, x2L = sL.x2, y1L = sL.y1, y2L = sL.y2;
+                    double x1R = sR.x1, x2R = sR.x2, y1R = sR.y1, y2R = sR.y2;
+                    for (size_t i = 0; i < n; ++i) {
+                        const double inL = work[i][0];
+                        const double inR = work[i][1];
+                        const double outL = b0L * inL + b1L * x1L + b2L * x2L - a1L * y1L - a2L * y2L;
+                        const double outR = b0R * inR + b1R * x1R + b2R * x2R - a1R * y1R - a2R * y2R;
+                        x2L = x1L; x1L = inL; y2L = y1L; y1L = outL;
+                        x2R = x1R; x1R = inR; y2R = y1R; y1R = outR;
+                        work[i][0] = outL;
+                        work[i][1] = outR;
+                    }
+                    sL.x1 = x1L; sL.x2 = x2L; sL.y1 = y1L; sL.y2 = y2L;
+                    sR.x1 = x1R; sR.x2 = x2R; sR.y1 = y1R; sR.y2 = y2R;
                 }
-                lastPreLim = static_cast<double>(chPtr[(frames - 1) * stride]);
-            }
-            maxInAbs = std::max(maxInAbs, chMaxIn);
 
-            if (runLimiter) {
-                limiter.processBlock(chPtr, frames, stride, laFrames,
-                                     bassCeil, alignBass, peakCeil, rmsCeil, chRmsCeilSq,
-                                     alignPeak, bassRel, guardRel);
-            }
-
-            if (maxInAbs <= 1e-7 && mHasActiveTail) [[unlikely]] {
-                double chMaxOut = 0.0;
-                p = chPtr;
-                for (size_t i = 0; i < frames; ++i, p += stride) {
-                    chMaxOut = std::max(chMaxOut, std::fabs(static_cast<double>(*p)));
+                for (size_t s = nShared; s < nL; ++s) {
+                    BiquadStage& st = mCurLeft.stages[s];
+                    const double b0 = st.b0, b1 = st.b1, b2 = st.b2, a1 = st.a1, a2 = st.a2;
+                    double x1 = st.x1, x2 = st.x2, y1 = st.y1, y2 = st.y2;
+                    for (size_t i = 0; i < n; ++i) {
+                        const double in = work[i][0];
+                        const double out = b0 * in + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+                        x2 = x1; x1 = in; y2 = y1; y1 = out;
+                        work[i][0] = out;
+                    }
+                    st.x1 = x1; st.x2 = x2; st.y1 = y1; st.y2 = y2;
                 }
-                maxOutAbs = std::max(maxOutAbs, chMaxOut);
-            }
-        };
+                for (size_t s = nShared; s < nR; ++s) {
+                    BiquadStage& st = mCurRight.stages[s];
+                    const double b0 = st.b0, b1 = st.b1, b2 = st.b2, a1 = st.a1, a2 = st.a2;
+                    double x1 = st.x1, x2 = st.x2, y1 = st.y1, y2 = st.y2;
+                    for (size_t i = 0; i < n; ++i) {
+                        const double in = work[i][1];
+                        const double out = b0 * in + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+                        x2 = x1; x1 = in; y2 = y1; y1 = out;
+                        work[i][1] = out;
+                    }
+                    st.x1 = x1; st.x2 = x2; st.y1 = y1; st.y2 = y2;
+                }
 
-        runSteadyChannel(buffer + 0, mCurLeft, mLimiterLeft,
-                         mCurLeftBassCeil, mCurLeftPeakCeil, 0.0, 0.0, mLastPreLimL);
-        runSteadyChannel(buffer + 1, mCurRight, mLimiterRight,
-                         mCurBassCeil, mCurPeakCeil, mCurRmsCeil, rmsCeilSq, mLastPreLimR);
+                p = buffer + offset * stride;
+                for (size_t i = 0; i < n; ++i, p += stride) {
+                    p[0] = static_cast<float>(work[i][0]);
+                    p[1] = static_cast<float>(work[i][1]);
+                }
+                lastL = static_cast<double>(static_cast<float>(work[n - 1][0]));
+                lastR = static_cast<double>(static_cast<float>(work[n - 1][1]));
+                offset += n;
+            }
+            mLastPreLimL = lastL;
+            mLastPreLimR = lastR;
+        } else {
+            double lastL = mLastPreLimL;
+            double lastR = mLastPreLimR;
+            float* __restrict__ p = buffer;
+            for (size_t i = 0; i < frames; ++i, p += stride) {
+                const double rawL = static_cast<double>(p[0]);
+                const double rawR = static_cast<double>(p[1]);
+                maxInAbs = std::max(maxInAbs, std::max(std::fabs(rawL), std::fabs(rawR)));
+                float outL = p[0];
+                float outR = p[1];
+                if (runLeftFilter) {
+                    outL = static_cast<float>(mCurLeft.process(rawL * inputScale));
+                    p[0] = outL;
+                }
+                if (runRightFilter) {
+                    outR = static_cast<float>(mCurRight.process(rawR * inputScale));
+                    p[1] = outR;
+                }
+                lastL = static_cast<double>(outL);
+                lastR = static_cast<double>(outR);
+            }
+            mLastPreLimL = lastL;
+            mLastPreLimR = lastR;
+        }
+
+        // 2) Run each channel's limiter sequentially so only one ~7-11 KB working set
+        //    is hot in L1D at a time with full SROA register promotion.
+        if (runLimiter) {
+            const size_t laFrames = mGuardLaFrames;
+            const double bassRel = mBassRelCoef;
+            const double guardRel = mGuardRelCoef;
+            mLimiterLeft.processBlock(buffer + 0, frames, stride, laFrames,
+                                      mCurLeftBassCeil, alignBass, mCurLeftPeakCeil,
+                                      0.0, 0.0, alignPeak, bassRel, guardRel);
+            mLimiterRight.processBlock(buffer + 1, frames, stride, laFrames,
+                                       mCurBassCeil, alignBass, mCurPeakCeil,
+                                       mCurRmsCeil, rmsCeilSq, alignPeak, bassRel, guardRel);
+        }
+
+        if (maxInAbs <= 1e-7 && mHasActiveTail) [[unlikely]] {
+            float* __restrict__ p = buffer;
+            for (size_t i = 0; i < frames; ++i, p += stride) {
+                maxOutAbs = std::max(maxOutAbs,
+                                     std::max(std::fabs(static_cast<double>(p[0])),
+                                              std::fabs(static_cast<double>(p[1]))));
+            }
+        }
     } else [[unlikely]] {
         double prevNormScale = 1.0;
         if (mPrevUsedNorm) {

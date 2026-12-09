@@ -168,6 +168,7 @@ private:
         size_t rmsWin = 1;
         size_t configuredLa = 0;
         size_t activeM2 = 1;
+        size_t unityRun = 0;
         double invActiveM2 = 1.0;
         double invRmsWin = 1.0;
         double sum1 = 1.0;
@@ -183,9 +184,10 @@ private:
         void ensureWindow(size_t laFrames, bool truePeak);
         float process(float sample, size_t laFrames, double ceiling,
                       double rmsCeiling, double rmsCeilSq, double relCoef, bool truePeak);
+        template <bool kTruePeak, bool kUseRms, bool kUseRel>
         void processBlock(float* __restrict__ channelPtr, size_t frames, size_t stride,
                           size_t laFrames, double ceiling, double rmsCeiling,
-                          double rmsCeilSq, double relCoef, bool truePeak);
+                          double rmsCeilSq, double relCoef);
     };
 
     struct DelayLine {
