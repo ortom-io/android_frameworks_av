@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace android {
 
@@ -40,6 +41,22 @@ double anchoredShelfFc(double fCornerHz, double shelfGainDb) {
     }
     const double sqrtA = std::pow(10.0, shelfGainDb / 80.0);
     return fCornerHz / std::max(1e-3, sqrtA);
+}
+
+[[gnu::always_inline]] inline double fastMax(double a, double b) {
+#if defined(__aarch64__)
+    return std::fmax(a, b);
+#else
+    return (a > b) ? a : b;
+#endif
+}
+
+[[gnu::always_inline]] inline float fastMax(float a, float b) {
+#if defined(__aarch64__)
+    return std::fmax(a, b);
+#else
+    return (a > b) ? a : b;
+#endif
 }
 
 [[gnu::always_inline]] inline double mulAdd(double a, double b, double c) {
@@ -299,7 +316,7 @@ void SpeakerShaper::ChannelGuard::ensureWindow(size_t laFrames, bool truePeak) {
     }
 }
 
-void SpeakerShaper::ChannelGuard::reset() {
+[[gnu::cold]] void SpeakerShaper::ChannelGuard::reset() {
     ring.fill(0.0f);
     qIdx.fill(0);
     qVal.fill(1.0);
@@ -424,16 +441,20 @@ template <bool kTruePeak, bool kUseRms, bool kUseRel>
         double rmsCeilSq, double relCoef) {
     // Non-escaping local copies enable SROA (keep hot state in CPU registers across the block).
     const uint32_t m1 = static_cast<uint32_t>(kTruePeak ? laFrames : (laFrames + 1));
-    const bool useTruePeak = kTruePeak && (laFrames >= 4);
     const bool usePeak = (ceiling > 0.0);
     // Catmull-Rom 4x cubic Lebesgue constant is 1.25 (at t=0.5), so if all 4 history
     // samples are <= 0.8 * ceiling, the interpolated true-peak cannot exceed ceiling.
-    const double tpSkipThresh = 0.8 * ceiling;
+    // Setting threshold to +inf when ceiling <= 0 folds the usePeak check into one compare.
+    const double tpSkipThresh = (usePeak && laFrames >= 4)
+            ? (0.8 * ceiling)
+            : std::numeric_limits<double>::infinity();
+    const double peakThresh = usePeak ? ceiling : std::numeric_limits<double>::infinity();
     const double oneMinusRel = 1.0 - relCoef;
     const size_t lActiveM2 = activeM2;
     const double lInvActiveM2 = invActiveM2;
     const size_t lRmsWin = rmsWin;
     const double lInvRmsWin = invRmsWin;
+    const double rmsSumCeilSq = rmsCeilSq * static_cast<double>(lRmsWin);
     const size_t unityThreshold = static_cast<size_t>(m1) + 2 * lActiveM2 + 1;
 
     float* __restrict__ const ringPtr = ring.data();
@@ -467,26 +488,30 @@ template <bool kTruePeak, bool kUseRms, bool kUseRel>
         const float sample = *p;
         const double in = static_cast<double>(sample);
         const double absIn = std::fabs(in);
-        double peakEst = absIn;
+        double g = 1.0;
+
         if constexpr (kTruePeak) {
-            if (useTruePeak) {
-                const double winMax = std::max(std::max(lAbsH0, lAbsH1), std::max(lAbsH2, absIn));
-                if (usePeak && winMax > tpSkipThresh) [[unlikely]] {
-                    const double tp = cubicTruePeak4x(lH0, lH1, lH2, in);
-                    peakEst = std::max(tp, lAbsH2);
-                } else {
-                    peakEst = lAbsH2;
+            const double winMax = fastMax(fastMax(lAbsH0, lAbsH1), fastMax(lAbsH2, absIn));
+            if (winMax > tpSkipThresh) [[unlikely]] {
+                const double tp = cubicTruePeak4x(lH0, lH1, lH2, in);
+                const double peakEst = fastMax(tp, lAbsH2);
+                if (peakEst > peakThresh) [[unlikely]] {
+                    g = ceiling / peakEst;
                 }
-                lH0 = lH1;
-                lH1 = lH2;
-                lH2 = in;
-                lAbsH0 = lAbsH1;
-                lAbsH1 = lAbsH2;
-                lAbsH2 = absIn;
+            }
+            lH0 = lH1;
+            lH1 = lH2;
+            lH2 = in;
+            lAbsH0 = lAbsH1;
+            lAbsH1 = lAbsH2;
+            lAbsH2 = absIn;
+        } else {
+            // Avoid ternary if-conversion to unconditional fdiv on ARM64.
+            if (absIn > peakThresh) [[unlikely]] {
+                g = ceiling / absIn;
             }
         }
 
-        double g = (usePeak && peakEst > ceiling) ? (ceiling / peakEst) : 1.0;
         if constexpr (kUseRms) {
             const double sq = in * in;
             const double oldSq = rmsBufPtr[lRmsPos];
@@ -495,11 +520,10 @@ template <bool kTruePeak, bool kUseRms, bool kUseRel>
                 lRmsPos = 0;
                 lRmsSqSum = sumArray(rmsBufPtr, lRmsWin);
             } else {
-                lRmsSqSum = std::max(0.0, lRmsSqSum + sq - oldSq);
+                lRmsSqSum = fastMax(0.0, lRmsSqSum + sq - oldSq);
             }
-            const double rmsSq = lRmsSqSum * lInvRmsWin;
-            if (rmsSq > rmsCeilSq) [[unlikely]] {
-                const double gRms = rmsCeiling / std::sqrt(rmsSq);
+            if (lRmsSqSum > rmsSumCeilSq) [[unlikely]] {
+                const double gRms = rmsCeiling / std::sqrt(lRmsSqSum * lInvRmsWin);
                 if (gRms < g) {
                     g = gRms;
                 }
@@ -594,7 +618,7 @@ template <bool kTruePeak, bool kUseRms, bool kUseRel>
         lPos = (nextPos == laFrames) ? 0 : nextPos;
 
         const double aPop = std::fabs(static_cast<double>(pop));
-        if (usePeak && aPop * gain > ceiling) [[unlikely]] {
+        if (aPop * gain > peakThresh) [[unlikely]] {
             gain = ceiling / aPop;
         }
         *p = static_cast<float>(static_cast<double>(pop) * gain);
@@ -674,7 +698,7 @@ void SpeakerShaper::LinkwitzRileySplit::configure(double fcHz, double sampleRate
     highOut = (2.0 * lp1 - in) - lp2;
 }
 
-void SpeakerShaper::ChannelLimiter::reset(bool full) {
+[[gnu::cold]] void SpeakerShaper::ChannelLimiter::reset(bool full) {
     bassSplit.resetState();
     if (full) {
         bassGuard.reset();
@@ -729,9 +753,9 @@ inline float SpeakerShaper::ChannelLimiter::process(float sample, size_t laFrame
         double peakCeil, double rmsCeil, double rmsCeilSq, bool alignPeak,
         double bassRelCoef, double guardRelCoef) {
     if (bassCeil > 0.0) {
-        // Chunked LR2 split + contiguous bassGuard (full SROA & unity fast-path) + highDelay.
-        constexpr size_t kChunk = 256;
-        alignas(64) float lowBuf[kChunk];
+        // Chunked LR2 split + contiguous bassGuard using pre-allocated member scratch
+        // (avoids AOSP -ftrivial-auto-var-init=zero stack memset@PLT and realignment).
+        float* __restrict__ const lowBuf = lowScratch.data();
         const double splitGain = bassSplit.gain;
         double s1 = bassSplit.s1;
         double s2 = bassSplit.s2;
@@ -740,7 +764,7 @@ inline float SpeakerShaper::ChannelLimiter::process(float sample, size_t laFrame
 
         size_t offset = 0;
         while (offset < frames) {
-            const size_t n = std::min(kChunk, frames - offset);
+            const size_t n = std::min(kWorkChunk, frames - offset);
             float* __restrict__ p = channelPtr + offset * stride;
             for (size_t i = 0; i < n; ++i, p += stride) {
                 const double in = static_cast<double>(*p);
@@ -760,13 +784,9 @@ inline float SpeakerShaper::ChannelLimiter::process(float sample, size_t laFrame
                 *p = delayedHigh;
             }
 
-            if (bassRelCoef > 0.0) {
-                bassGuard.processBlock<false, false, true>(
-                        lowBuf, n, 1, laFrames, bassCeil, 0.0, 0.0, bassRelCoef);
-            } else {
-                bassGuard.processBlock<false, false, false>(
-                        lowBuf, n, 1, laFrames, bassCeil, 0.0, 0.0, 0.0);
-            }
+            // mBassRelCoef is always > 0 when configured.
+            bassGuard.processBlock<false, false, true>(
+                    lowBuf, n, 1, laFrames, bassCeil, 0.0, 0.0, bassRelCoef);
 
             p = channelPtr + offset * stride;
             for (size_t i = 0; i < n; ++i, p += stride) {
@@ -807,26 +827,19 @@ inline float SpeakerShaper::ChannelLimiter::process(float sample, size_t laFrame
     }
 
     if (peakCeil > 0.0 || rmsCeil > 0.0) {
+        // When rmsCeil > 0, mGuardRelCoef is always > 0 (reconfigure sets guardRelCoef = bassRelCoef).
         if (rmsCeil > 0.0) {
-            if (guardRelCoef > 0.0) {
-                totalGuard.processBlock<true, true, true>(
-                        channelPtr, frames, stride, laFrames,
-                        peakCeil, rmsCeil, rmsCeilSq, guardRelCoef);
-            } else {
-                totalGuard.processBlock<true, true, false>(
-                        channelPtr, frames, stride, laFrames,
-                        peakCeil, rmsCeil, rmsCeilSq, 0.0);
-            }
+            totalGuard.processBlock<true, true, true>(
+                    channelPtr, frames, stride, laFrames,
+                    peakCeil, rmsCeil, rmsCeilSq, guardRelCoef);
+        } else if (guardRelCoef > 0.0) {
+            totalGuard.processBlock<true, false, true>(
+                    channelPtr, frames, stride, laFrames,
+                    peakCeil, 0.0, 0.0, guardRelCoef);
         } else {
-            if (guardRelCoef > 0.0) {
-                totalGuard.processBlock<true, false, true>(
-                        channelPtr, frames, stride, laFrames,
-                        peakCeil, 0.0, 0.0, guardRelCoef);
-            } else {
-                totalGuard.processBlock<true, false, false>(
-                        channelPtr, frames, stride, laFrames,
-                        peakCeil, 0.0, 0.0, 0.0);
-            }
+            totalGuard.processBlock<true, false, false>(
+                    channelPtr, frames, stride, laFrames,
+                    peakCeil, 0.0, 0.0, 0.0);
         }
     } else if (alignPeak) {
         peakDelay.processBlock(channelPtr, frames, stride, laFrames);
@@ -952,7 +965,8 @@ void SpeakerShaper::setParams(float sliderAmpl, const Config& config) {
     mCtrlSeq.store(seq + 2u, std::memory_order_release);
 }
 
-bool SpeakerShaper::tryReadControl(uint32_t& outSeq, ControlSnapshot& outSnap) const {
+[[gnu::cold]] bool SpeakerShaper::tryReadControl(uint32_t& outSeq,
+                                                 ControlSnapshot& outSnap) const {
     // Bounded non-blocking seqlock read: if the writer is preempted mid-update,
     // return false so the RT audio thread keeps its previous consistent snapshot
     // and picks up the new config on the next buffer.
@@ -1010,7 +1024,7 @@ void SpeakerShaper::reset() {
     mResetRequested.store(true, std::memory_order_release);
 }
 
-void SpeakerShaper::reconfigure(const ControlSnapshot& ctrl, uint32_t sampleRate) {
+[[gnu::cold]] void SpeakerShaper::reconfigure(const ControlSnapshot& ctrl, uint32_t sampleRate) {
     const float clampedMidDb = std::min(0.0f, ctrl.config.midCapDb);
     const float clampedHighDb = std::min(clampedMidDb, ctrl.config.highCapDb);
     const float clampedAmpl = std::min(1.0f, ctrl.sliderAmpl);
@@ -1270,6 +1284,147 @@ inline double SpeakerShaper::processChannel(double rawSample, double curIn, doub
     return curOut;
 }
 
+[[gnu::cold, gnu::noinline]] void SpeakerShaper::applyReset() {
+    mCurLeft.resetState();
+    mCurRight.resetState();
+    mPrevLeft.resetState();
+    mPrevRight.resetState();
+    mLimiterLeft.reset(true);
+    mLimiterRight.reset(true);
+    mFadeRemaining = 0;
+    mLimiterDrainRemaining = 0;
+    mPreDeclickRemaining = 0;
+    mPendingPreDeclick = false;
+    mLastPreLimL = 0.0;
+    mLastPreLimR = 0.0;
+    mPreDeclickL = 0.0;
+    mPreDeclickR = 0.0;
+    mPrevFadeInvSlider = 1.0;
+    mHasActiveTail = false;
+    mSilentInputFrames = 0;
+    mInitialized = false;
+}
+
+[[gnu::cold, gnu::noinline]] void SpeakerShaper::processTransition(
+        float* __restrict__ buffer, size_t frames, size_t stride, uint32_t sampleRate,
+        bool alignBass, bool alignPeak, bool runLimiter, double rmsCeilSq,
+        double& outMaxIn, double& outMaxOut) {
+    double prevNormScale = 1.0;
+    if (mPrevUsedNorm) {
+        if (mCurUsedNorm) {
+            prevNormScale = mCurInvSlider;
+        } else {
+            // Keep previous loudness normalization scale continuous across the crossfade out.
+            prevNormScale = (mCurSliderAmpl > 1e-6f)
+                    ? (1.0 / static_cast<double>(std::min(1.0f, mCurSliderAmpl)))
+                    : mPrevFadeInvSlider;
+        }
+    }
+
+    double maxInAbs = 0.0;
+    double maxOutAbs = 0.0;
+    float* __restrict__ framePtr = buffer;
+    for (size_t i = 0; i < frames; ++i, framePtr += stride) {
+        const bool isFading = (mFadeRemaining > 0);
+        const double alpha = isFading
+                ? (static_cast<double>(mFadeTotal - mFadeRemaining + 1) /
+                   static_cast<double>(mFadeTotal))
+                : 1.0;
+
+        const double rawL = static_cast<double>(framePtr[0]);
+        const double rawR = static_cast<double>(framePtr[1]);
+        maxInAbs = std::fmax(maxInAbs, std::fmax(std::fabs(rawL), std::fabs(rawR)));
+        const double curInL = mCurUsedNorm ? (rawL * mCurInvSlider) : rawL;
+        const double curInR = mCurUsedNorm ? (rawR * mCurInvSlider) : rawR;
+        const double prevInL = mPrevUsedNorm ? (rawL * prevNormScale) : rawL;
+        const double prevInR = mPrevUsedNorm ? (rawR * prevNormScale) : rawR;
+
+        float outL = framePtr[0];
+        float outR = framePtr[1];
+        if (!mCurLeft.bypass || (isFading && !mPrevLeft.bypass)) {
+            outL = static_cast<float>(processChannel(
+                    rawL, curInL, prevInL, mPrevLeft, mCurLeft, isFading, alpha));
+        }
+        if (!mCurRight.bypass || (isFading && !mPrevRight.bypass)) {
+            outR = static_cast<float>(processChannel(
+                    rawR, curInR, prevInR, mPrevRight, mCurRight, isFading, alpha));
+        }
+
+        if (mPendingPreDeclick) {
+            mPreDeclickL = mLastPreLimL - static_cast<double>(outL);
+            mPreDeclickR = mLastPreLimR - static_cast<double>(outR);
+            mPreDeclickTotal = std::max<size_t>(1, sampleRate / 100);
+            mPreDeclickRemaining = mPreDeclickTotal;
+            mPendingPreDeclick = false;
+        }
+        if (mPreDeclickRemaining > 0) {
+            const double w = static_cast<double>(mPreDeclickRemaining - 1) /
+                    static_cast<double>(mPreDeclickTotal);
+            outL = static_cast<float>(static_cast<double>(outL) + mPreDeclickL * w);
+            outR = static_cast<float>(static_cast<double>(outR) + mPreDeclickR * w);
+            --mPreDeclickRemaining;
+        }
+        mLastPreLimL = static_cast<double>(outL);
+        mLastPreLimR = static_cast<double>(outR);
+
+        if (runLimiter) {
+            const float dryL = outL;
+            const float dryR = outR;
+            outL = mLimiterLeft.process(outL, mGuardLaFrames, mCurLeftBassCeil, alignBass,
+                                        mCurLeftPeakCeil, 0.0, 0.0, alignPeak,
+                                        mBassRelCoef, mGuardRelCoef);
+            outR = mLimiterRight.process(outR, mGuardLaFrames, mCurBassCeil, alignBass,
+                                         mCurPeakCeil, mCurRmsCeil, rmsCeilSq, alignPeak,
+                                         mBassRelCoef, mGuardRelCoef);
+            if (mLimiterDrainRemaining > 0 && mLimiterDrainRemaining <= mFadeTotal) {
+                const double beta =
+                        static_cast<double>(mFadeTotal - mLimiterDrainRemaining + 1) /
+                        static_cast<double>(mFadeTotal);
+                outL = static_cast<float>(outL + beta * (dryL - outL));
+                outR = static_cast<float>(outR + beta * (dryR - outR));
+            }
+        }
+        framePtr[0] = outL;
+        framePtr[1] = outR;
+        maxOutAbs = std::fmax(maxOutAbs,
+                              std::fmax(std::fabs(static_cast<double>(outL)),
+                                        std::fabs(static_cast<double>(outR))));
+
+        if (isFading) {
+            --mFadeRemaining;
+            if (mFadeRemaining == 0 && mLimiterDrainRemaining == 0 &&
+                    mPreDeclickRemaining == 0 &&
+                    mCurLeft.bypass && mCurRight.bypass && !runLimiter) {
+                mCurBypassAll = true;
+                break;
+            }
+        }
+        if (mLimiterDrainRemaining > 0) {
+            --mLimiterDrainRemaining;
+            if (mLimiterDrainRemaining == 0) {
+                mLimiterLeft.reset(true);
+                mLimiterRight.reset(true);
+                mCurLeftBassCeil = 0.0;
+                mCurLeftPeakCeil = 0.0;
+                mCurBassCeil = 0.0;
+                mCurPeakCeil = 0.0;
+                mCurRmsCeil = 0.0;
+                mGuardLaFrames = 0;
+                alignBass = false;
+                alignPeak = false;
+                runLimiter = false;
+                if (mCurLeft.bypass && mCurRight.bypass &&
+                        mFadeRemaining == 0 && mPreDeclickRemaining == 0) {
+                    mCurBypassAll = true;
+                    break;
+                }
+            }
+        }
+    }
+    outMaxIn = maxInAbs;
+    outMaxOut = maxOutAbs;
+}
+
 void SpeakerShaper::process(float* __restrict__ buffer, size_t frames,
                             uint32_t channelCount, uint32_t sampleRate) {
     if (buffer == nullptr || frames == 0 || channelCount < 2 || sampleRate == 0) [[unlikely]] {
@@ -1285,24 +1440,7 @@ void SpeakerShaper::process(float* __restrict__ buffer, size_t frames,
 
     if (mResetRequested.load(std::memory_order_relaxed) &&
             mResetRequested.exchange(false, std::memory_order_acquire)) [[unlikely]] {
-        mCurLeft.resetState();
-        mCurRight.resetState();
-        mPrevLeft.resetState();
-        mPrevRight.resetState();
-        mLimiterLeft.reset(true);
-        mLimiterRight.reset(true);
-        mFadeRemaining = 0;
-        mLimiterDrainRemaining = 0;
-        mPreDeclickRemaining = 0;
-        mPendingPreDeclick = false;
-        mLastPreLimL = 0.0;
-        mLastPreLimR = 0.0;
-        mPreDeclickL = 0.0;
-        mPreDeclickR = 0.0;
-        mPrevFadeInvSlider = 1.0;
-        mHasActiveTail = false;
-        mSilentInputFrames = 0;
-        mInitialized = false;
+        applyReset();
     }
 
     if (!mInitialized || seq != mLastAppliedSeq || sampleRate != mLastSampleRate) [[unlikely]] {
@@ -1325,29 +1463,25 @@ void SpeakerShaper::process(float* __restrict__ buffer, size_t frames,
         return;
     }
 
-    bool alignBass = (mCurLeftBassCeil > 0.0 || mCurBassCeil > 0.0) && (mGuardLaFrames > 0);
-    bool alignPeak = (mCurLeftPeakCeil > 0.0 || mCurPeakCeil > 0.0 || mCurRmsCeil > 0.0) &&
+    const bool alignBass = (mCurLeftBassCeil > 0.0 || mCurBassCeil > 0.0) && (mGuardLaFrames > 0);
+    const bool alignPeak = (mCurLeftPeakCeil > 0.0 || mCurPeakCeil > 0.0 || mCurRmsCeil > 0.0) &&
             (mGuardLaFrames > 0);
-    bool runLimiter = alignBass || alignPeak;
+    const bool runLimiter = alignBass || alignPeak;
     const double rmsCeilSq = mCurRmsCeil * mCurRmsCeil;
     double maxInAbs = 0.0;
     double maxOutAbs = 0.0;
-    float* __restrict__ framePtr = buffer;
     const size_t stride = channelCount;
 
     if (!isTransitioning) [[likely]] {
         // Steady-state hot path:
-        // 1) Filter L and R together in one interleaved pass so both independent biquad
-        //    recurrence chains execute in parallel (ILP / dual-FMA pipes).
+        // 1) Filter L and R together in one interleaved pass using pre-allocated member
+        //    mStereoWork (avoids AOSP stack memset@PLT and realignment) with 4-way float
+        //    fmaxnm input peak detection and single-FMA y1 biquad recurrence.
         const double inputScale = mCurUsedNorm ? mCurInvSlider : 1.0;
         const bool runLeftFilter = !mCurLeft.bypass;
         const bool runRightFilter = !mCurRight.bypass;
         if (runLeftFilter && runRightFilter) [[likely]] {
-            // Stereo 2-lane SLP-vectorizable stage-outer pass: processes L and R shared
-            // biquad stages in parallel (ARM64 NEON fmla.2d / x86-64 SSE2 packed double)
-            // so both channels share one recurrence latency pipe in full 64-bit precision.
-            constexpr size_t kChunk = 256;
-            alignas(64) double work[kChunk][2];
+            double (*__restrict__ const work)[2] = mStereoWork;
             const double scaleL = inputScale * mCurLeft.preGain;
             const double scaleR = inputScale * mCurRight.preGain;
             const size_t nL = mCurLeft.numStages;
@@ -1355,30 +1489,48 @@ void SpeakerShaper::process(float* __restrict__ buffer, size_t frames,
             const size_t nShared = std::min(nL, nR);
             double lastL = mLastPreLimL;
             double lastR = mLastPreLimR;
+            float maxF0 = 0.0f, maxF1 = 0.0f, maxF2 = 0.0f, maxF3 = 0.0f;
 
             size_t offset = 0;
             while (offset < frames) {
-                const size_t n = std::min(kChunk, frames - offset);
+                const size_t n = std::min(kWorkChunk, frames - offset);
                 float* __restrict__ p = buffer + offset * stride;
                 if (stride == 2) [[likely]] {
-                    for (size_t i = 0; i < n; ++i) {
-                        const double rawL = static_cast<double>(p[i * 2 + 0]);
-                        const double rawR = static_cast<double>(p[i * 2 + 1]);
-                        maxInAbs = std::max(maxInAbs, std::max(std::fabs(rawL), std::fabs(rawR)));
-                        work[i][0] = rawL * scaleL;
-                        work[i][1] = rawR * scaleR;
+                    size_t i = 0;
+                    for (; i + 2 <= n; i += 2) {
+                        const float f0 = p[i * 2 + 0];
+                        const float f1 = p[i * 2 + 1];
+                        const float f2 = p[i * 2 + 2];
+                        const float f3 = p[i * 2 + 3];
+                        maxF0 = fastMax(maxF0, std::fabs(f0));
+                        maxF1 = fastMax(maxF1, std::fabs(f1));
+                        maxF2 = fastMax(maxF2, std::fabs(f2));
+                        maxF3 = fastMax(maxF3, std::fabs(f3));
+                        work[i + 0][0] = static_cast<double>(f0) * scaleL;
+                        work[i + 0][1] = static_cast<double>(f1) * scaleR;
+                        work[i + 1][0] = static_cast<double>(f2) * scaleL;
+                        work[i + 1][1] = static_cast<double>(f3) * scaleR;
+                    }
+                    for (; i < n; ++i) {
+                        const float f0 = p[i * 2 + 0];
+                        const float f1 = p[i * 2 + 1];
+                        maxF0 = fastMax(maxF0, std::fabs(f0));
+                        maxF1 = fastMax(maxF1, std::fabs(f1));
+                        work[i][0] = static_cast<double>(f0) * scaleL;
+                        work[i][1] = static_cast<double>(f1) * scaleR;
                     }
                 } else {
                     for (size_t i = 0; i < n; ++i, p += stride) {
-                        const double rawL = static_cast<double>(p[0]);
-                        const double rawR = static_cast<double>(p[1]);
-                        maxInAbs = std::max(maxInAbs, std::max(std::fabs(rawL), std::fabs(rawR)));
-                        work[i][0] = rawL * scaleL;
-                        work[i][1] = rawR * scaleR;
+                        const float f0 = p[0];
+                        const float f1 = p[1];
+                        maxF0 = fastMax(maxF0, std::fabs(f0));
+                        maxF1 = fastMax(maxF1, std::fabs(f1));
+                        work[i][0] = static_cast<double>(f0) * scaleL;
+                        work[i][1] = static_cast<double>(f1) * scaleR;
                     }
                 }
 
-                // Pre-negated a1/a2 + FMA break the y1 recurrence down to 1 single fmla.2d
+                // Pre-negated a1/a2 + FMA break the y1 recurrence down to 1 single fmadd
                 // on the critical path (feedforward + na2*y2 executes in parallel with y1).
                 for (size_t s = 0; s < nShared; ++s) {
                     BiquadStage& sL = mCurLeft.stages[s];
@@ -1452,6 +1604,8 @@ void SpeakerShaper::process(float* __restrict__ buffer, size_t frames,
                 lastR = static_cast<double>(static_cast<float>(work[n - 1][1]));
                 offset += n;
             }
+            maxInAbs = static_cast<double>(fastMax(fastMax(maxF0, maxF1),
+                                                   fastMax(maxF2, maxF3)));
             mLastPreLimL = lastL;
             mLastPreLimR = lastR;
         } else {
@@ -1461,7 +1615,7 @@ void SpeakerShaper::process(float* __restrict__ buffer, size_t frames,
             for (size_t i = 0; i < frames; ++i, p += stride) {
                 const double rawL = static_cast<double>(p[0]);
                 const double rawR = static_cast<double>(p[1]);
-                maxInAbs = std::max(maxInAbs, std::max(std::fabs(rawL), std::fabs(rawR)));
+                maxInAbs = fastMax(maxInAbs, fastMax(std::fabs(rawL), std::fabs(rawR)));
                 float outL = p[0];
                 float outR = p[1];
                 if (runLeftFilter) {
@@ -1494,123 +1648,18 @@ void SpeakerShaper::process(float* __restrict__ buffer, size_t frames,
         }
 
         if (maxInAbs <= 1e-7 && mHasActiveTail) [[unlikely]] {
+            float m0 = 0.0f, m1 = 0.0f;
             float* __restrict__ p = buffer;
             for (size_t i = 0; i < frames; ++i, p += stride) {
-                maxOutAbs = std::max(maxOutAbs,
-                                     std::max(std::fabs(static_cast<double>(p[0])),
-                                              std::fabs(static_cast<double>(p[1]))));
+                m0 = fastMax(m0, std::fabs(p[0]));
+                m1 = fastMax(m1, std::fabs(p[1]));
             }
+            maxOutAbs = static_cast<double>(fastMax(m0, m1));
         }
     } else [[unlikely]] {
-        double prevNormScale = 1.0;
-        if (mPrevUsedNorm) {
-            if (mCurUsedNorm) {
-                prevNormScale = mCurInvSlider;
-            } else {
-                // Keep previous loudness normalization scale continuous across the crossfade out.
-                prevNormScale = (mCurSliderAmpl > 1e-6f)
-                        ? (1.0 / static_cast<double>(std::min(1.0f, mCurSliderAmpl)))
-                        : mPrevFadeInvSlider;
-            }
-        }
-
-        for (size_t i = 0; i < frames; ++i, framePtr += stride) {
-            const bool isFading = (mFadeRemaining > 0);
-            const double alpha = isFading
-                    ? (static_cast<double>(mFadeTotal - mFadeRemaining + 1) /
-                       static_cast<double>(mFadeTotal))
-                    : 1.0;
-
-            const double rawL = static_cast<double>(framePtr[0]);
-            const double rawR = static_cast<double>(framePtr[1]);
-            maxInAbs = std::max(maxInAbs, std::max(std::fabs(rawL), std::fabs(rawR)));
-            const double curInL = mCurUsedNorm ? (rawL * mCurInvSlider) : rawL;
-            const double curInR = mCurUsedNorm ? (rawR * mCurInvSlider) : rawR;
-            const double prevInL = mPrevUsedNorm ? (rawL * prevNormScale) : rawL;
-            const double prevInR = mPrevUsedNorm ? (rawR * prevNormScale) : rawR;
-
-            float outL = framePtr[0];
-            float outR = framePtr[1];
-            if (!mCurLeft.bypass || (isFading && !mPrevLeft.bypass)) {
-                outL = static_cast<float>(processChannel(
-                        rawL, curInL, prevInL, mPrevLeft, mCurLeft, isFading, alpha));
-            }
-            if (!mCurRight.bypass || (isFading && !mPrevRight.bypass)) {
-                outR = static_cast<float>(processChannel(
-                        rawR, curInR, prevInR, mPrevRight, mCurRight, isFading, alpha));
-            }
-
-            if (mPendingPreDeclick) {
-                mPreDeclickL = mLastPreLimL - static_cast<double>(outL);
-                mPreDeclickR = mLastPreLimR - static_cast<double>(outR);
-                mPreDeclickTotal = std::max<size_t>(1, sampleRate / 100);
-                mPreDeclickRemaining = mPreDeclickTotal;
-                mPendingPreDeclick = false;
-            }
-            if (mPreDeclickRemaining > 0) {
-                const double w = static_cast<double>(mPreDeclickRemaining - 1) /
-                        static_cast<double>(mPreDeclickTotal);
-                outL = static_cast<float>(static_cast<double>(outL) + mPreDeclickL * w);
-                outR = static_cast<float>(static_cast<double>(outR) + mPreDeclickR * w);
-                --mPreDeclickRemaining;
-            }
-            mLastPreLimL = static_cast<double>(outL);
-            mLastPreLimR = static_cast<double>(outR);
-
-            if (runLimiter) {
-                const float dryL = outL;
-                const float dryR = outR;
-                outL = mLimiterLeft.process(outL, mGuardLaFrames, mCurLeftBassCeil, alignBass,
-                                            mCurLeftPeakCeil, 0.0, 0.0, alignPeak,
-                                            mBassRelCoef, mGuardRelCoef);
-                outR = mLimiterRight.process(outR, mGuardLaFrames, mCurBassCeil, alignBass,
-                                             mCurPeakCeil, mCurRmsCeil, rmsCeilSq, alignPeak,
-                                             mBassRelCoef, mGuardRelCoef);
-                if (mLimiterDrainRemaining > 0 && mLimiterDrainRemaining <= mFadeTotal) {
-                    const double beta =
-                            static_cast<double>(mFadeTotal - mLimiterDrainRemaining + 1) /
-                            static_cast<double>(mFadeTotal);
-                    outL = static_cast<float>(outL + beta * (dryL - outL));
-                    outR = static_cast<float>(outR + beta * (dryR - outR));
-                }
-            }
-            framePtr[0] = outL;
-            framePtr[1] = outR;
-            maxOutAbs = std::max(maxOutAbs,
-                                 std::max(std::fabs(static_cast<double>(outL)),
-                                          std::fabs(static_cast<double>(outR))));
-
-            if (isFading) {
-                --mFadeRemaining;
-                if (mFadeRemaining == 0 && mLimiterDrainRemaining == 0 &&
-                        mPreDeclickRemaining == 0 &&
-                        mCurLeft.bypass && mCurRight.bypass && !runLimiter) {
-                    mCurBypassAll = true;
-                    break;
-                }
-            }
-            if (mLimiterDrainRemaining > 0) {
-                --mLimiterDrainRemaining;
-                if (mLimiterDrainRemaining == 0) {
-                    mLimiterLeft.reset(true);
-                    mLimiterRight.reset(true);
-                    mCurLeftBassCeil = 0.0;
-                    mCurLeftPeakCeil = 0.0;
-                    mCurBassCeil = 0.0;
-                    mCurPeakCeil = 0.0;
-                    mCurRmsCeil = 0.0;
-                    mGuardLaFrames = 0;
-                    alignBass = false;
-                    alignPeak = false;
-                    runLimiter = false;
-                    if (mCurLeft.bypass && mCurRight.bypass &&
-                            mFadeRemaining == 0 && mPreDeclickRemaining == 0) {
-                        mCurBypassAll = true;
-                        break;
-                    }
-                }
-            }
-        }
+        processTransition(buffer, frames, stride, sampleRate,
+                          alignBass, alignPeak, runLimiter, rmsCeilSq,
+                          maxInAbs, maxOutAbs);
     }
 
     if (mCurBypassAll) {

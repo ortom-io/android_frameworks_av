@@ -143,6 +143,7 @@ private:
      * cascaded 2x boxcar S-curve smoother for glitch-free limiting.
      */
     static constexpr size_t kCacheLineSize = 64;
+    static constexpr size_t kWorkChunk = 256;
 
     struct ChannelGuard {
         static constexpr size_t kMaxLookahead = 512;
@@ -220,6 +221,7 @@ private:
         DelayLine highDelay;
         ChannelGuard totalGuard;
         DelayLine peakDelay;
+        alignas(kCacheLineSize) std::array<float, kWorkChunk> lowScratch{};
 
         void reset(bool full);
         void configureSplit(double fcHz, double sampleRate);
@@ -233,8 +235,13 @@ private:
                           double bassRelCoef, double guardRelCoef);
     };
 
-    bool tryReadControl(uint32_t& outSeq, ControlSnapshot& outSnap) const;
+    [[gnu::cold]] bool tryReadControl(uint32_t& outSeq, ControlSnapshot& outSnap) const;
     [[gnu::cold]] void reconfigure(const ControlSnapshot& ctrl, uint32_t sampleRate);
+    [[gnu::cold, gnu::noinline]] void applyReset();
+    [[gnu::cold, gnu::noinline]] void processTransition(
+            float* __restrict__ buffer, size_t frames, size_t stride, uint32_t sampleRate,
+            bool alignBass, bool alignPeak, bool runLimiter, double rmsCeilSq,
+            double& outMaxIn, double& outMaxOut);
     double processChannel(double rawSample, double curIn, double prevIn,
                           FilterChain& prevChain, FilterChain& curChain,
                           bool isFading, double alpha);
@@ -316,6 +323,7 @@ private:
 
     ChannelLimiter mLimiterLeft;
     ChannelLimiter mLimiterRight;
+    alignas(kCacheLineSize) double mStereoWork[kWorkChunk][2]{};
 };
 
 } // namespace android
