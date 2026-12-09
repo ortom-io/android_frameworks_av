@@ -5791,11 +5791,7 @@ void MixerThread::applyTrackSpeakerLeftCap_l(bool multibandCap, float portVolume
 }
 
 static void resetMixerTrackVolumeToZero(AudioMixer* mixer, int trackId) {
-    // Force mPrevVolume -> 0 even if mVolume is already 0 from an interrupted ramp.
-    float eps = 1e-6f;
     float zeroVol = 0.0f;
-    mixer->setParameter(trackId, AudioMixer::VOLUME, AudioMixer::VOLUME0, &eps);
-    mixer->setParameter(trackId, AudioMixer::VOLUME, AudioMixer::VOLUME1, &eps);
     mixer->setParameter(trackId, AudioMixer::VOLUME, AudioMixer::VOLUME0, &zeroVol);
     mixer->setParameter(trackId, AudioMixer::VOLUME, AudioMixer::VOLUME1, &zeroVol);
 }
