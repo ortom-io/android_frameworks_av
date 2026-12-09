@@ -28,7 +28,7 @@ namespace android {
  *
  * Combines asymmetric left-channel (top earpiece speaker) high-shelf ceiling
  * protection, configurable 2nd/4th-order Butterworth subsonic filtering,
- * optional music-only dynamic loudness compensation (with low-volume peaking
+ * optional dynamic loudness compensation (with low-volume peaking
  * trim), and lookahead per-band/true-peak/10 ms RMS limiters with
  * phase-matched L/R crossover delay alignment. Performs 10 ms click-free
  * crossfading, smooth idle drain, and zero-compute bypass whenever disabled or

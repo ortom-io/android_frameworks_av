@@ -1858,10 +1858,8 @@ protected:
                            }
 
     void applyTrackSpeakerLeftCap_l(bool multibandCap, float portVolume,
-                                    float sliderAmpl, audio_stream_type_t streamType,
-                                    bool internalMute, float* leftVol,
+                                    float sliderAmpl, bool internalMute, float* leftVol,
                                     bool* hasCpuSpeakerTrack,
-                                    bool* hasMusicSpeakerTrack,
                                     float* maxCpuSpeakerSliderAmpl) const REQUIRES(mutex());
 
     void updateHalSupportedLatencyModes_l() REQUIRES(mutex());
@@ -1869,7 +1867,6 @@ protected:
     void setHalLatencyMode_l() override REQUIRES(mutex());
 
     float mLastSpeakerShaperSliderAmpl = -1.0f;
-    bool mLastSpeakerShaperHasMusic = false;
 };
 
 class DirectOutputThread : public PlaybackThread, public virtual IAfDirectOutputThread {

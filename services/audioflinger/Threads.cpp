@@ -5647,7 +5647,6 @@ void MixerThread::threadLoop_standby()
         }
     }
     mLastSpeakerShaperSliderAmpl = -1.0f;
-    mLastSpeakerShaperHasMusic = false;
     mSpeakerShaper.reset();
     PlaybackThread::threadLoop_standby();
 }
@@ -5778,17 +5777,12 @@ void MixerThread::threadLoop_sleepTime()
 
 // prepareTracks_l() must be called with ThreadBase::mutex() held
 void MixerThread::applyTrackSpeakerLeftCap_l(bool multibandCap, float portVolume,
-                                              float sliderAmpl, audio_stream_type_t streamType,
-                                              bool internalMute, float* leftVol,
+                                              float sliderAmpl, bool internalMute, float* leftVol,
                                               bool* hasCpuSpeakerTrack,
-                                              bool* hasMusicSpeakerTrack,
                                               float* maxCpuSpeakerSliderAmpl) const
 {
     if (!internalMute && sliderAmpl > 0.f) {
         *hasCpuSpeakerTrack = true;
-        if (streamType == AUDIO_STREAM_MUSIC) {
-            *hasMusicSpeakerTrack = true;
-        }
         *maxCpuSpeakerSliderAmpl = std::max(*maxCpuSpeakerSliderAmpl, sliderAmpl);
     }
     if (!multibandCap) {
@@ -5897,7 +5891,6 @@ PlaybackThread::mixer_state MixerThread::prepareTracks_l(
     const bool multibandCap = mSpeakerLeftMultiband.load(std::memory_order_relaxed);
     float maxCpuSpeakerSliderAmpl = 0.0f;
     bool hasCpuSpeakerTrack = false;
-    bool hasMusicSpeakerTrack = false;
     for (const auto& t : mActivePlaybackTracksView) {
         // this const just means the local variable doesn't change
         IAfTrack* const track = t.get();
@@ -6113,9 +6106,8 @@ PlaybackThread::mixer_state MixerThread::prepareTracks_l(
                 vrf *= voipRight * vh;
                 if (!voipHandledByHal) {
                     applyTrackSpeakerLeftCap_l(multibandCap, portVolume, voipRight,
-                                               track->streamType(), track->getInternalMute(),
-                                               &vlf, &hasCpuSpeakerTrack,
-                                               &hasMusicSpeakerTrack, &maxCpuSpeakerSliderAmpl);
+                                               track->getInternalMute(), &vlf,
+                                               &hasCpuSpeakerTrack, &maxCpuSpeakerSliderAmpl);
                 }
 
                 if (track->getInternalMute()) {
@@ -6360,9 +6352,8 @@ PlaybackThread::mixer_state MixerThread::prepareTracks_l(
                 vrf *= vRight * vh;
                 if (!voipHandledByHal) {
                     applyTrackSpeakerLeftCap_l(multibandCap, portVolume, vRight,
-                                               track->streamType(), track->getInternalMute(),
-                                               &vlf, &hasCpuSpeakerTrack,
-                                               &hasMusicSpeakerTrack, &maxCpuSpeakerSliderAmpl);
+                                               track->getInternalMute(), &vlf,
+                                               &hasCpuSpeakerTrack, &maxCpuSpeakerSliderAmpl);
                 }
                 // assuming master volume and stream type volume each go up to 1.0,
                 // then derive vl and vr as U8.24 versions for the effect chain
@@ -6725,25 +6716,20 @@ PlaybackThread::mixer_state MixerThread::prepareTracks_l(
     const bool onSpeaker = outDeviceTypes_l().count(AUDIO_DEVICE_OUT_SPEAKER) > 0;
     if (!onSpeaker) {
         mLastSpeakerShaperSliderAmpl = -1.0f;
-        mLastSpeakerShaperHasMusic = false;
     } else if (hasCpuSpeakerTrack) {
         mLastSpeakerShaperSliderAmpl = maxCpuSpeakerSliderAmpl;
-        mLastSpeakerShaperHasMusic = hasMusicSpeakerTrack;
     }
     if (onSpeaker && (hasCpuSpeakerTrack || mLastSpeakerShaperSliderAmpl > 0.0f)) {
         shaperSliderAmpl = hasCpuSpeakerTrack
                 ? maxCpuSpeakerSliderAmpl
                 : mLastSpeakerShaperSliderAmpl;
-        const bool effectiveMusicTrack = hasCpuSpeakerTrack
-                ? hasMusicSpeakerTrack
-                : mLastSpeakerShaperHasMusic;
         shaperConfig.multibandCap = multibandCap;
         shaperConfig.midCapDb = mSpeakerLeftMidCapDb.load(std::memory_order_relaxed);
         shaperConfig.highCapDb = mSpeakerLeftHighCapDb.load(std::memory_order_relaxed);
         shaperConfig.fc1BaseHz = mSpeakerLeftFc1Hz.load(std::memory_order_relaxed);
         shaperConfig.fc2BaseHz = mSpeakerLeftFc2Hz.load(std::memory_order_relaxed);
         shaperConfig.fc2Q = mSpeakerLeftFc2Q.load(std::memory_order_relaxed);
-        shaperConfig.loudnessEnabled = loudnessEnabled && effectiveMusicTrack;
+        shaperConfig.loudnessEnabled = loudnessEnabled;
         shaperConfig.loudnessBassCapDb = mSpeakerLoudnessBassCapDb.load(std::memory_order_relaxed);
         shaperConfig.loudnessFcHighHz = mSpeakerLoudnessFcHighHz.load(std::memory_order_relaxed);
         shaperConfig.loudnessFcLowHz = mSpeakerLoudnessFcLowHz.load(std::memory_order_relaxed);
