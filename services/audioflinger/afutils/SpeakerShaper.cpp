@@ -488,80 +488,155 @@ void SpeakerShaper::setParams(float sliderAmpl, const Config& config) {
              clampedLeftBass <= 0.0f && clampedLeftPeak <= 0.0f &&
              clampedBassCeil <= 0.0f && clampedCeil <= 0.0f && clampedRmsCeil <= 0.0f);
 
-    if (fastBypass && mCtrlFastBypass.load(std::memory_order_relaxed) &&
-            !differs(sliderAmpl, mCtrlSliderAmpl.load(std::memory_order_relaxed))) {
+    ControlSnapshot nextCtrl;
+    nextCtrl.sliderAmpl = sliderAmpl;
+    nextCtrl.config = config;
+    nextCtrl.config.multibandCap = hasCap;
+    nextCtrl.config.loudnessLowVolDipDb = clampedDipDb;
+    nextCtrl.config.loudnessLowVolDipQ = clampedDipQ;
+    nextCtrl.config.subsonicHz = std::max(0.0f, config.subsonicHz);
+    nextCtrl.config.subsonicOrder = normOrder;
+    nextCtrl.config.leftSubsonicHz = std::max(0.0f, config.leftSubsonicHz);
+    nextCtrl.config.leftSubsonicOrder = normLeftOrder;
+    nextCtrl.config.leftBassCeil = clampedLeftBass;
+    nextCtrl.config.leftPeakCeil = clampedLeftPeak;
+    nextCtrl.config.bassCeil = clampedBassCeil;
+    nextCtrl.config.bassSplitHz = clampedBassSplitHz;
+    nextCtrl.config.peakCeil = clampedCeil;
+    nextCtrl.config.rmsCeil = clampedRmsCeil;
+
+    if (fastBypass && mWriterFastBypass && !differs(sliderAmpl, mWriterCtrl.sliderAmpl)) {
         return;
     }
 
+    const Config& cur = mWriterCtrl.config;
+    const Config& next = nextCtrl.config;
     const bool changed =
-            fastBypass != mCtrlFastBypass.load(std::memory_order_relaxed) ||
-            differs(sliderAmpl, mCtrlSliderAmpl.load(std::memory_order_relaxed)) ||
-            hasCap != mCtrlMultibandCap.load(std::memory_order_relaxed) ||
-            differs(config.midCapDb, mCtrlMidCapDb.load(std::memory_order_relaxed)) ||
-            differs(config.highCapDb, mCtrlHighCapDb.load(std::memory_order_relaxed)) ||
-            differs(config.fc1BaseHz, mCtrlFc1BaseHz.load(std::memory_order_relaxed)) ||
-            differs(config.fc2BaseHz, mCtrlFc2BaseHz.load(std::memory_order_relaxed)) ||
-            differs(config.fc2Q, mCtrlFc2Q.load(std::memory_order_relaxed)) ||
-            config.loudnessEnabled != mCtrlLoudnessEnabled.load(std::memory_order_relaxed) ||
-            differs(config.loudnessBassCapDb,
-                    mCtrlLoudnessBassCapDb.load(std::memory_order_relaxed)) ||
-            differs(config.loudnessFcHighHz,
-                    mCtrlLoudnessFcHighHz.load(std::memory_order_relaxed)) ||
-            differs(config.loudnessFcLowHz,
-                    mCtrlLoudnessFcLowHz.load(std::memory_order_relaxed)) ||
-            differs(config.loudnessRefDb, mCtrlLoudnessRefDb.load(std::memory_order_relaxed)) ||
-            differs(config.loudnessLowVolDipHz,
-                    mCtrlLoudnessLowVolDipHz.load(std::memory_order_relaxed)) ||
-            differs(clampedDipDb, mCtrlLoudnessLowVolDipDb.load(std::memory_order_relaxed)) ||
-            differs(clampedDipQ, mCtrlLoudnessLowVolDipQ.load(std::memory_order_relaxed)) ||
-            differs(config.loudnessLowVolDipStartDb,
-                    mCtrlLoudnessLowVolDipStartDb.load(std::memory_order_relaxed)) ||
-            differs(config.loudnessLowVolDipFullDb,
-                    mCtrlLoudnessLowVolDipFullDb.load(std::memory_order_relaxed)) ||
-            differs(config.subsonicHz, mCtrlSubsonicHz.load(std::memory_order_relaxed)) ||
-            normOrder != mCtrlSubsonicOrder.load(std::memory_order_relaxed) ||
-            differs(config.leftSubsonicHz, mCtrlLeftSubsonicHz.load(std::memory_order_relaxed)) ||
-            normLeftOrder != mCtrlLeftSubsonicOrder.load(std::memory_order_relaxed) ||
-            differs(clampedLeftBass, mCtrlLeftBassCeil.load(std::memory_order_relaxed)) ||
-            differs(clampedLeftPeak, mCtrlLeftPeakCeil.load(std::memory_order_relaxed)) ||
-            differs(clampedBassCeil, mCtrlBassCeil.load(std::memory_order_relaxed)) ||
-            differs(clampedBassSplitHz, mCtrlBassSplitHz.load(std::memory_order_relaxed)) ||
-            differs(clampedCeil, mCtrlPeakCeil.load(std::memory_order_relaxed)) ||
-            differs(clampedRmsCeil, mCtrlRmsCeil.load(std::memory_order_relaxed));
+            fastBypass != mWriterFastBypass ||
+            differs(nextCtrl.sliderAmpl, mWriterCtrl.sliderAmpl) ||
+            next.multibandCap != cur.multibandCap ||
+            differs(next.midCapDb, cur.midCapDb) ||
+            differs(next.highCapDb, cur.highCapDb) ||
+            differs(next.fc1BaseHz, cur.fc1BaseHz) ||
+            differs(next.fc2BaseHz, cur.fc2BaseHz) ||
+            differs(next.fc2Q, cur.fc2Q) ||
+            next.loudnessEnabled != cur.loudnessEnabled ||
+            differs(next.loudnessBassCapDb, cur.loudnessBassCapDb) ||
+            differs(next.loudnessFcHighHz, cur.loudnessFcHighHz) ||
+            differs(next.loudnessFcLowHz, cur.loudnessFcLowHz) ||
+            differs(next.loudnessRefDb, cur.loudnessRefDb) ||
+            differs(next.loudnessLowVolDipHz, cur.loudnessLowVolDipHz) ||
+            differs(next.loudnessLowVolDipDb, cur.loudnessLowVolDipDb) ||
+            differs(next.loudnessLowVolDipQ, cur.loudnessLowVolDipQ) ||
+            differs(next.loudnessLowVolDipStartDb, cur.loudnessLowVolDipStartDb) ||
+            differs(next.loudnessLowVolDipFullDb, cur.loudnessLowVolDipFullDb) ||
+            differs(next.subsonicHz, cur.subsonicHz) ||
+            next.subsonicOrder != cur.subsonicOrder ||
+            differs(next.leftSubsonicHz, cur.leftSubsonicHz) ||
+            next.leftSubsonicOrder != cur.leftSubsonicOrder ||
+            differs(next.leftBassCeil, cur.leftBassCeil) ||
+            differs(next.leftPeakCeil, cur.leftPeakCeil) ||
+            differs(next.bassCeil, cur.bassCeil) ||
+            differs(next.bassSplitHz, cur.bassSplitHz) ||
+            differs(next.peakCeil, cur.peakCeil) ||
+            differs(next.rmsCeil, cur.rmsCeil);
 
     if (!changed) {
         return;
     }
 
+    mWriterFastBypass = fastBypass;
+    mWriterCtrl = nextCtrl;
+
+    // Seqlock write: odd sequence marks update in progress; release fence prevents
+    // payload stores from reordering before the odd marker, final release store commits.
+    const uint32_t seq = mCtrlSeq.load(std::memory_order_relaxed);
+    mCtrlSeq.store(seq + 1u, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+
     mCtrlFastBypass.store(fastBypass, std::memory_order_relaxed);
-    mCtrlSliderAmpl.store(sliderAmpl, std::memory_order_relaxed);
-    mCtrlMultibandCap.store(hasCap, std::memory_order_relaxed);
-    mCtrlMidCapDb.store(config.midCapDb, std::memory_order_relaxed);
-    mCtrlHighCapDb.store(config.highCapDb, std::memory_order_relaxed);
-    mCtrlFc1BaseHz.store(config.fc1BaseHz, std::memory_order_relaxed);
-    mCtrlFc2BaseHz.store(config.fc2BaseHz, std::memory_order_relaxed);
-    mCtrlFc2Q.store(config.fc2Q, std::memory_order_relaxed);
-    mCtrlLoudnessEnabled.store(config.loudnessEnabled, std::memory_order_relaxed);
-    mCtrlLoudnessBassCapDb.store(config.loudnessBassCapDb, std::memory_order_relaxed);
-    mCtrlLoudnessFcHighHz.store(config.loudnessFcHighHz, std::memory_order_relaxed);
-    mCtrlLoudnessFcLowHz.store(config.loudnessFcLowHz, std::memory_order_relaxed);
-    mCtrlLoudnessRefDb.store(config.loudnessRefDb, std::memory_order_relaxed);
-    mCtrlLoudnessLowVolDipHz.store(config.loudnessLowVolDipHz, std::memory_order_relaxed);
-    mCtrlLoudnessLowVolDipDb.store(clampedDipDb, std::memory_order_relaxed);
-    mCtrlLoudnessLowVolDipQ.store(clampedDipQ, std::memory_order_relaxed);
-    mCtrlLoudnessLowVolDipStartDb.store(config.loudnessLowVolDipStartDb, std::memory_order_relaxed);
-    mCtrlLoudnessLowVolDipFullDb.store(config.loudnessLowVolDipFullDb, std::memory_order_relaxed);
-    mCtrlSubsonicHz.store(std::max(0.0f, config.subsonicHz), std::memory_order_relaxed);
-    mCtrlSubsonicOrder.store(normOrder, std::memory_order_relaxed);
-    mCtrlLeftSubsonicHz.store(std::max(0.0f, config.leftSubsonicHz), std::memory_order_relaxed);
-    mCtrlLeftSubsonicOrder.store(normLeftOrder, std::memory_order_relaxed);
-    mCtrlLeftBassCeil.store(clampedLeftBass, std::memory_order_relaxed);
-    mCtrlLeftPeakCeil.store(clampedLeftPeak, std::memory_order_relaxed);
-    mCtrlBassCeil.store(clampedBassCeil, std::memory_order_relaxed);
-    mCtrlBassSplitHz.store(clampedBassSplitHz, std::memory_order_relaxed);
-    mCtrlPeakCeil.store(clampedCeil, std::memory_order_relaxed);
-    mCtrlRmsCeil.store(clampedRmsCeil, std::memory_order_relaxed);
-    mCtrlSeq.fetch_add(1, std::memory_order_release);
+    mCtrlSliderAmpl.store(nextCtrl.sliderAmpl, std::memory_order_relaxed);
+    mCtrlMultibandCap.store(next.multibandCap, std::memory_order_relaxed);
+    mCtrlMidCapDb.store(next.midCapDb, std::memory_order_relaxed);
+    mCtrlHighCapDb.store(next.highCapDb, std::memory_order_relaxed);
+    mCtrlFc1BaseHz.store(next.fc1BaseHz, std::memory_order_relaxed);
+    mCtrlFc2BaseHz.store(next.fc2BaseHz, std::memory_order_relaxed);
+    mCtrlFc2Q.store(next.fc2Q, std::memory_order_relaxed);
+    mCtrlLoudnessEnabled.store(next.loudnessEnabled, std::memory_order_relaxed);
+    mCtrlLoudnessBassCapDb.store(next.loudnessBassCapDb, std::memory_order_relaxed);
+    mCtrlLoudnessFcHighHz.store(next.loudnessFcHighHz, std::memory_order_relaxed);
+    mCtrlLoudnessFcLowHz.store(next.loudnessFcLowHz, std::memory_order_relaxed);
+    mCtrlLoudnessRefDb.store(next.loudnessRefDb, std::memory_order_relaxed);
+    mCtrlLoudnessLowVolDipHz.store(next.loudnessLowVolDipHz, std::memory_order_relaxed);
+    mCtrlLoudnessLowVolDipDb.store(next.loudnessLowVolDipDb, std::memory_order_relaxed);
+    mCtrlLoudnessLowVolDipQ.store(next.loudnessLowVolDipQ, std::memory_order_relaxed);
+    mCtrlLoudnessLowVolDipStartDb.store(next.loudnessLowVolDipStartDb, std::memory_order_relaxed);
+    mCtrlLoudnessLowVolDipFullDb.store(next.loudnessLowVolDipFullDb, std::memory_order_relaxed);
+    mCtrlSubsonicHz.store(next.subsonicHz, std::memory_order_relaxed);
+    mCtrlSubsonicOrder.store(next.subsonicOrder, std::memory_order_relaxed);
+    mCtrlLeftSubsonicHz.store(next.leftSubsonicHz, std::memory_order_relaxed);
+    mCtrlLeftSubsonicOrder.store(next.leftSubsonicOrder, std::memory_order_relaxed);
+    mCtrlLeftBassCeil.store(next.leftBassCeil, std::memory_order_relaxed);
+    mCtrlLeftPeakCeil.store(next.leftPeakCeil, std::memory_order_relaxed);
+    mCtrlBassCeil.store(next.bassCeil, std::memory_order_relaxed);
+    mCtrlBassSplitHz.store(next.bassSplitHz, std::memory_order_relaxed);
+    mCtrlPeakCeil.store(next.peakCeil, std::memory_order_relaxed);
+    mCtrlRmsCeil.store(next.rmsCeil, std::memory_order_relaxed);
+    mCtrlSeq.store(seq + 2u, std::memory_order_release);
+}
+
+bool SpeakerShaper::tryReadControl(uint32_t& outSeq, ControlSnapshot& outSnap) const {
+    // Bounded non-blocking seqlock read: if the writer is preempted mid-update,
+    // return false so the RT audio thread keeps its previous consistent snapshot
+    // and picks up the new config on the next buffer.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const uint32_t seq1 = mCtrlSeq.load(std::memory_order_acquire);
+        if ((seq1 & 1u) != 0u) {
+            return false;
+        }
+        ControlSnapshot snap;
+        snap.sliderAmpl = mCtrlSliderAmpl.load(std::memory_order_relaxed);
+        snap.config.multibandCap = mCtrlMultibandCap.load(std::memory_order_relaxed);
+        snap.config.midCapDb = mCtrlMidCapDb.load(std::memory_order_relaxed);
+        snap.config.highCapDb = mCtrlHighCapDb.load(std::memory_order_relaxed);
+        snap.config.fc1BaseHz = mCtrlFc1BaseHz.load(std::memory_order_relaxed);
+        snap.config.fc2BaseHz = mCtrlFc2BaseHz.load(std::memory_order_relaxed);
+        snap.config.fc2Q = mCtrlFc2Q.load(std::memory_order_relaxed);
+        snap.config.loudnessEnabled = mCtrlLoudnessEnabled.load(std::memory_order_relaxed);
+        snap.config.loudnessBassCapDb = mCtrlLoudnessBassCapDb.load(std::memory_order_relaxed);
+        snap.config.loudnessFcHighHz = mCtrlLoudnessFcHighHz.load(std::memory_order_relaxed);
+        snap.config.loudnessFcLowHz = mCtrlLoudnessFcLowHz.load(std::memory_order_relaxed);
+        snap.config.loudnessRefDb = mCtrlLoudnessRefDb.load(std::memory_order_relaxed);
+        snap.config.loudnessLowVolDipHz =
+                mCtrlLoudnessLowVolDipHz.load(std::memory_order_relaxed);
+        snap.config.loudnessLowVolDipDb =
+                mCtrlLoudnessLowVolDipDb.load(std::memory_order_relaxed);
+        snap.config.loudnessLowVolDipQ =
+                mCtrlLoudnessLowVolDipQ.load(std::memory_order_relaxed);
+        snap.config.loudnessLowVolDipStartDb =
+                mCtrlLoudnessLowVolDipStartDb.load(std::memory_order_relaxed);
+        snap.config.loudnessLowVolDipFullDb =
+                mCtrlLoudnessLowVolDipFullDb.load(std::memory_order_relaxed);
+        snap.config.subsonicHz = mCtrlSubsonicHz.load(std::memory_order_relaxed);
+        snap.config.subsonicOrder = mCtrlSubsonicOrder.load(std::memory_order_relaxed);
+        snap.config.leftSubsonicHz = mCtrlLeftSubsonicHz.load(std::memory_order_relaxed);
+        snap.config.leftSubsonicOrder = mCtrlLeftSubsonicOrder.load(std::memory_order_relaxed);
+        snap.config.leftBassCeil = mCtrlLeftBassCeil.load(std::memory_order_relaxed);
+        snap.config.leftPeakCeil = mCtrlLeftPeakCeil.load(std::memory_order_relaxed);
+        snap.config.bassCeil = mCtrlBassCeil.load(std::memory_order_relaxed);
+        snap.config.bassSplitHz = mCtrlBassSplitHz.load(std::memory_order_relaxed);
+        snap.config.peakCeil = mCtrlPeakCeil.load(std::memory_order_relaxed);
+        snap.config.rmsCeil = mCtrlRmsCeil.load(std::memory_order_relaxed);
+
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint32_t seq2 = mCtrlSeq.load(std::memory_order_relaxed);
+        if (seq1 == seq2) {
+            outSeq = seq1;
+            outSnap = snap;
+            return true;
+        }
+    }
+    return false;
 }
 
 void SpeakerShaper::reset() {
@@ -707,7 +782,8 @@ void SpeakerShaper::reconfigure(const ControlSnapshot& ctrl, uint32_t sampleRate
             : 0;
 
     // Drain active limiter delay rings smoothly when turning off instead of snapping to 0.
-    const bool drainActiveLimiter = mInitialized && (sampleRate == mLastSampleRate) &&
+    const bool drainActiveLimiter = mInitialized && mHasActiveTail &&
+            (sampleRate == mLastSampleRate) &&
             (mGuardLaFrames > 0) && (targetLaFrames == 0);
     const double nextLeftBassCeil = drainActiveLimiter ? mCurLeftBassCeil : targetLeftBassCeil;
     const double nextBassCeil = drainActiveLimiter ? mCurBassCeil : targetBassCeil;
@@ -733,7 +809,10 @@ void SpeakerShaper::reconfigure(const ControlSnapshot& ctrl, uint32_t sampleRate
         mLimiterRight.reset(true);
     }
 
+    const bool turningOffSilence = !mCurBypassAll && !mHasActiveTail &&
+            nextLeft.bypass && nextRight.bypass && !anyBass && !anyPeak;
     const bool needFade = mInitialized && (sampleRate == mLastSampleRate) &&
+            !turningOffSilence &&
             (!mCurBypassAll || !nextLeft.bypass || !nextRight.bypass);
     const bool interruptedFade = needFade && (mFadeRemaining > 0);
     if (interruptedFade) {
@@ -796,6 +875,7 @@ void SpeakerShaper::reconfigure(const ControlSnapshot& ctrl, uint32_t sampleRate
     mCurRight = nextRight;
     mCurBypassAll = nextBypassAll;
     mCurUsedNorm = nextUsedNorm;
+    mCurSliderAmpl = ctrl.sliderAmpl;
     mCurInvSlider = nextInvSlider;
     mCurLeftBassCeil = nextLeftBassCeil;
     mCurLeftPeakCeil = nextLeftPeakCeil;
@@ -826,7 +906,8 @@ void SpeakerShaper::process(float* buffer, size_t frames,
     }
 
     const uint32_t seq = mCtrlSeq.load(std::memory_order_acquire);
-    if (seq == mLastAppliedSeq && mCurBypassAll && mFadeRemaining == 0 &&
+    if (!mResetRequested.load(std::memory_order_relaxed) &&
+            seq == mLastAppliedSeq && mCurBypassAll && mFadeRemaining == 0 &&
             mLimiterDrainRemaining == 0 && mPreDeclickRemaining == 0 && !mPendingPreDeclick) {
         return;
     }
@@ -848,51 +929,27 @@ void SpeakerShaper::process(float* buffer, size_t frames,
         mPreDeclickL = 0.0;
         mPreDeclickR = 0.0;
         mPrevFadeInvSlider = 1.0;
+        mHasActiveTail = false;
+        mSilentInputFrames = 0;
         mInitialized = false;
     }
 
-    float rawSliderAmpl = mCtrlSliderAmpl.load(std::memory_order_relaxed);
     if (!mInitialized || seq != mLastAppliedSeq || sampleRate != mLastSampleRate) {
+        uint32_t snapSeq = 0;
         ControlSnapshot snap;
-        snap.sliderAmpl = rawSliderAmpl;
-        snap.config.multibandCap = mCtrlMultibandCap.load(std::memory_order_relaxed);
-        snap.config.midCapDb = mCtrlMidCapDb.load(std::memory_order_relaxed);
-        snap.config.highCapDb = mCtrlHighCapDb.load(std::memory_order_relaxed);
-        snap.config.fc1BaseHz = mCtrlFc1BaseHz.load(std::memory_order_relaxed);
-        snap.config.fc2BaseHz = mCtrlFc2BaseHz.load(std::memory_order_relaxed);
-        snap.config.fc2Q = mCtrlFc2Q.load(std::memory_order_relaxed);
-        snap.config.loudnessEnabled = mCtrlLoudnessEnabled.load(std::memory_order_relaxed);
-        snap.config.loudnessBassCapDb = mCtrlLoudnessBassCapDb.load(std::memory_order_relaxed);
-        snap.config.loudnessFcHighHz = mCtrlLoudnessFcHighHz.load(std::memory_order_relaxed);
-        snap.config.loudnessFcLowHz = mCtrlLoudnessFcLowHz.load(std::memory_order_relaxed);
-        snap.config.loudnessRefDb = mCtrlLoudnessRefDb.load(std::memory_order_relaxed);
-        snap.config.loudnessLowVolDipHz =
-                mCtrlLoudnessLowVolDipHz.load(std::memory_order_relaxed);
-        snap.config.loudnessLowVolDipDb =
-                mCtrlLoudnessLowVolDipDb.load(std::memory_order_relaxed);
-        snap.config.loudnessLowVolDipQ =
-                mCtrlLoudnessLowVolDipQ.load(std::memory_order_relaxed);
-        snap.config.loudnessLowVolDipStartDb =
-                mCtrlLoudnessLowVolDipStartDb.load(std::memory_order_relaxed);
-        snap.config.loudnessLowVolDipFullDb =
-                mCtrlLoudnessLowVolDipFullDb.load(std::memory_order_relaxed);
-        snap.config.subsonicHz = mCtrlSubsonicHz.load(std::memory_order_relaxed);
-        snap.config.subsonicOrder = mCtrlSubsonicOrder.load(std::memory_order_relaxed);
-        snap.config.leftSubsonicHz = mCtrlLeftSubsonicHz.load(std::memory_order_relaxed);
-        snap.config.leftSubsonicOrder = mCtrlLeftSubsonicOrder.load(std::memory_order_relaxed);
-        snap.config.leftBassCeil = mCtrlLeftBassCeil.load(std::memory_order_relaxed);
-        snap.config.leftPeakCeil = mCtrlLeftPeakCeil.load(std::memory_order_relaxed);
-        snap.config.bassCeil = mCtrlBassCeil.load(std::memory_order_relaxed);
-        snap.config.bassSplitHz = mCtrlBassSplitHz.load(std::memory_order_relaxed);
-        snap.config.peakCeil = mCtrlPeakCeil.load(std::memory_order_relaxed);
-        snap.config.rmsCeil = mCtrlRmsCeil.load(std::memory_order_relaxed);
-
-        reconfigure(snap, sampleRate);
-        mLastAppliedSeq = seq;
+        if (tryReadControl(snapSeq, snap)) {
+            reconfigure(snap, sampleRate);
+            mLastAppliedSeq = snapSeq;
+        } else if (mLastSampleRate == 0) {
+            // Never configured yet and writer is mid-update; wait for next buffer.
+            return;
+        }
     }
 
     if (mFadeRemaining == 0 && mLimiterDrainRemaining == 0 &&
             mPreDeclickRemaining == 0 && !mPendingPreDeclick && mCurBypassAll) {
+        mHasActiveTail = false;
+        mSilentInputFrames = 0;
         return;
     }
 
@@ -902,8 +959,8 @@ void SpeakerShaper::process(float* buffer, size_t frames,
             prevNormScale = mCurInvSlider;
         } else {
             // Keep previous loudness normalization scale continuous across the crossfade out.
-            prevNormScale = (rawSliderAmpl > 1e-6f)
-                    ? (1.0 / static_cast<double>(std::min(1.0f, rawSliderAmpl)))
+            prevNormScale = (mCurSliderAmpl > 1e-6f)
+                    ? (1.0 / static_cast<double>(std::min(1.0f, mCurSliderAmpl)))
                     : mPrevFadeInvSlider;
         }
     }
@@ -912,6 +969,8 @@ void SpeakerShaper::process(float* buffer, size_t frames,
     bool alignPeak = (mCurLeftPeakCeil > 0.0 || mCurPeakCeil > 0.0 || mCurRmsCeil > 0.0) &&
             (mGuardLaFrames > 0);
     bool runLimiter = alignBass || alignPeak;
+    double maxInAbs = 0.0;
+    double maxOutAbs = 0.0;
     for (size_t i = 0; i < frames; ++i) {
         float* const framePtr = &buffer[i * channelCount];
         const bool isFading = (mFadeRemaining > 0);
@@ -922,6 +981,7 @@ void SpeakerShaper::process(float* buffer, size_t frames,
 
         const double rawL = static_cast<double>(framePtr[0]);
         const double rawR = static_cast<double>(framePtr[1]);
+        maxInAbs = std::max(maxInAbs, std::max(std::fabs(rawL), std::fabs(rawR)));
         const double curInL = mCurUsedNorm ? (rawL * mCurInvSlider) : rawL;
         const double curInR = mCurUsedNorm ? (rawR * mCurInvSlider) : rawR;
         const double prevInL = mPrevUsedNorm ? (rawL * prevNormScale) : rawL;
@@ -974,6 +1034,9 @@ void SpeakerShaper::process(float* buffer, size_t frames,
         }
         framePtr[0] = outL;
         framePtr[1] = outR;
+        maxOutAbs = std::max(maxOutAbs,
+                             std::max(std::fabs(static_cast<double>(outL)),
+                                      std::fabs(static_cast<double>(outR))));
 
         if (isFading) {
             --mFadeRemaining;
@@ -1005,6 +1068,21 @@ void SpeakerShaper::process(float* buffer, size_t frames,
                 }
             }
         }
+    }
+
+    if (mCurBypassAll) {
+        mHasActiveTail = false;
+        mSilentInputFrames = 0;
+    } else if (maxInAbs > 1e-7) {
+        mSilentInputFrames = 0;
+        mHasActiveTail = true;
+    } else if (mHasActiveTail) {
+        mSilentInputFrames += frames;
+        const size_t minDrainFrames =
+                2 * mGuardLaFrames + std::max<size_t>(1, sampleRate / 50);
+        const size_t maxDrainFrames = std::max<size_t>(minDrainFrames, sampleRate / 4);
+        mHasActiveTail = (mSilentInputFrames < minDrainFrames) ||
+                (maxOutAbs > 1e-6 && mSilentInputFrames < maxDrainFrames);
     }
 }
 

@@ -27,9 +27,9 @@ namespace android {
  * Stereo speaker output shaper for CPU-mixed float PCM buffers.
  *
  * Combines asymmetric left-channel (top earpiece speaker) high-shelf ceiling
- * protection, configurable 2nd/4th-order Butterworth subsonic filtering,
- * optional dynamic loudness compensation (with low-volume peaking
- * trim), and lookahead per-band/true-peak/10 ms RMS limiters with
+ * protection, configurable 2nd-order Butterworth / 4th-order Linkwitz-Riley (LR4)
+ * subsonic filtering, optional dynamic loudness compensation (with low-volume
+ * peaking trim), and lookahead per-band/true-peak/10 ms RMS limiters with
  * phase-matched L/R crossover delay alignment. Performs 10 ms click-free
  * crossfading, smooth idle drain, and zero-compute bypass whenever disabled or
  * routed away from AUDIO_DEVICE_OUT_SPEAKER.
@@ -81,14 +81,16 @@ public:
     /** Process interleaved float PCM stereo buffer in place. */
     void process(float* buffer, size_t frames, uint32_t channelCount, uint32_t sampleRate);
 
-    // True when audio thread needs to keep feeding idle zero buffers to drain rings/tails.
+    // True when the audio thread needs to keep feeding idle zero buffers to drain
+    // active filter/limiter tails or transition cleanly into bypass.
+    // Audio-thread only (called by MixerThread when !hasFastMixer()).
     bool needsIdleDrain() const {
-        return !mCtrlFastBypass.load(std::memory_order_relaxed) ||
-                !mCurBypassAll ||
+        return mHasActiveTail ||
                 mFadeRemaining > 0 ||
                 mLimiterDrainRemaining > 0 ||
                 mPreDeclickRemaining > 0 ||
-                mPendingPreDeclick;
+                mPendingPreDeclick ||
+                (!mCurBypassAll && mCtrlFastBypass.load(std::memory_order_relaxed));
     }
 
 private:
@@ -210,12 +212,18 @@ private:
                       double bassRelCoef, double guardRelCoef);
     };
 
+    bool tryReadControl(uint32_t& outSeq, ControlSnapshot& outSnap) const;
     void reconfigure(const ControlSnapshot& ctrl, uint32_t sampleRate);
     double processChannel(double rawSample, double curIn, double prevIn,
                           FilterChain& prevChain, FilterChain& curChain,
                           bool isFading, double alpha);
 
-    // Control plane written by MixerThread, read lock-free by audio thread via mCtrlSeq.
+    // Writer-side shadow copy (accessed only by serialized setParams() callers).
+    bool mWriterFastBypass = true;
+    ControlSnapshot mWriterCtrl;
+
+    // Control plane written by MixerThread, read lock-free by audio thread via
+    // even/odd seqlock mCtrlSeq (even = stable, odd = update in progress).
     std::atomic<uint32_t> mCtrlSeq{0};
     std::atomic<bool> mCtrlFastBypass{true};
     std::atomic<float> mCtrlSliderAmpl{-1.0f};
@@ -258,8 +266,11 @@ private:
     bool mCurBypassAll = true;
     bool mCurUsedNorm = false;
     bool mPrevUsedNorm = false;
+    float mCurSliderAmpl = -1.0f;
     double mCurInvSlider = 1.0;
     double mPrevFadeInvSlider = 1.0;
+    bool mHasActiveTail = false;
+    size_t mSilentInputFrames = 0;
     double mCurLeftBassCeil = 0.0;
     double mCurLeftPeakCeil = 0.0;
     double mCurBassCeil = 0.0;
