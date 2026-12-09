@@ -79,11 +79,12 @@ public:
     void reset();
 
     /** Process interleaved float PCM stereo buffer in place. */
-    void process(float* buffer, size_t frames, uint32_t channelCount, uint32_t sampleRate);
+    [[gnu::hot]] void process(float* __restrict__ buffer, size_t frames,
+                              uint32_t channelCount, uint32_t sampleRate);
 
     // True when the audio thread needs to keep feeding idle zero buffers to drain
     // active filter/limiter tails or transition cleanly into bypass.
-    // Audio-thread only (called by MixerThread when !hasFastMixer()).
+    // Audio-thread only (called by FastMixer or MixerThread when !hasFastMixer()).
     bool needsIdleDrain() const {
         return mHasActiveTail ||
                 mFadeRemaining > 0 ||
@@ -141,19 +142,24 @@ private:
      * Lookahead envelope guard combining O(1) sliding-minimum lookahead with a
      * cascaded 2x boxcar S-curve smoother for glitch-free limiting.
      */
+    static constexpr size_t kCacheLineSize = 64;
+
     struct ChannelGuard {
         static constexpr size_t kMaxLookahead = 512;
-        static constexpr size_t kMaxQueue = kMaxLookahead + 4;
+        static constexpr size_t kMaxQueue = 1024;
+        static constexpr size_t kQueueMask = kMaxQueue - 1;
+        static_assert((kMaxQueue & kQueueMask) == 0 && kMaxQueue > kMaxLookahead + 2,
+                      "kMaxQueue must be a power of two larger than kMaxLookahead + 2");
         static constexpr size_t kMaxBoxcar = (kMaxLookahead / 2) + 2;
         static constexpr size_t kMaxRmsWindow = kMaxLookahead * 2;
         std::array<float, kMaxLookahead> ring{};
-        std::array<size_t, kMaxQueue> qIdx{};
+        std::array<uint32_t, kMaxQueue> qIdx{};
         std::array<double, kMaxQueue> qVal{};
         std::array<double, kMaxBoxcar> box1{};
         std::array<double, kMaxBoxcar> box2{};
         std::array<double, kMaxRmsWindow> rmsBuf{};
         size_t pos = 0;
-        size_t sampleIdx = 0;
+        uint32_t sampleIdx = 0;
         size_t qHead = 0;
         size_t qTail = 0;
         size_t box1Pos = 0;
@@ -162,6 +168,8 @@ private:
         size_t rmsWin = 1;
         size_t configuredLa = 0;
         size_t activeM2 = 1;
+        double invActiveM2 = 1.0;
+        double invRmsWin = 1.0;
         double sum1 = 1.0;
         double sum2 = 1.0;
         double rmsSqSum = 0.0;
@@ -172,8 +180,12 @@ private:
 
         void reset();
         void resetWindow(size_t m2, size_t rWin);
+        void ensureWindow(size_t laFrames, bool truePeak);
         float process(float sample, size_t laFrames, double ceiling,
-                      double rmsCeiling, double relCoef, bool truePeak);
+                      double rmsCeiling, double rmsCeilSq, double relCoef, bool truePeak);
+        void processBlock(float* __restrict__ channelPtr, size_t frames, size_t stride,
+                          size_t laFrames, double ceiling, double rmsCeiling,
+                          double rmsCeilSq, double relCoef, bool truePeak);
     };
 
     struct DelayLine {
@@ -182,6 +194,8 @@ private:
 
         void reset();
         float process(float sample, size_t delayFrames);
+        void processBlock(float* __restrict__ channelPtr, size_t frames, size_t stride,
+                          size_t delayFrames);
     };
 
     /**
@@ -207,13 +221,18 @@ private:
 
         void reset(bool full);
         void configureSplit(double fcHz, double sampleRate);
+        void ensureWindows(size_t laFrames);
         float process(float sample, size_t laFrames, double bassCeil, bool alignBass,
-                      double peakCeil, double rmsCeil, bool alignPeak,
+                      double peakCeil, double rmsCeil, double rmsCeilSq, bool alignPeak,
                       double bassRelCoef, double guardRelCoef);
+        void processBlock(float* __restrict__ channelPtr, size_t frames, size_t stride,
+                          size_t laFrames, double bassCeil, bool alignBass,
+                          double peakCeil, double rmsCeil, double rmsCeilSq, bool alignPeak,
+                          double bassRelCoef, double guardRelCoef);
     };
 
     bool tryReadControl(uint32_t& outSeq, ControlSnapshot& outSnap) const;
-    void reconfigure(const ControlSnapshot& ctrl, uint32_t sampleRate);
+    [[gnu::cold]] void reconfigure(const ControlSnapshot& ctrl, uint32_t sampleRate);
     double processChannel(double rawSample, double curIn, double prevIn,
                           FilterChain& prevChain, FilterChain& curChain,
                           bool isFading, double alpha);
@@ -224,7 +243,8 @@ private:
 
     // Control plane written by MixerThread, read lock-free by audio thread via
     // even/odd seqlock mCtrlSeq (even = stable, odd = update in progress).
-    std::atomic<uint32_t> mCtrlSeq{0};
+    // Isolated on its own cache line to avoid false sharing with writer/RT state.
+    alignas(kCacheLineSize) std::atomic<uint32_t> mCtrlSeq{0};
     std::atomic<bool> mCtrlFastBypass{true};
     std::atomic<float> mCtrlSliderAmpl{-1.0f};
     std::atomic<bool> mCtrlMultibandCap{false};
@@ -255,8 +275,8 @@ private:
     std::atomic<float> mCtrlRmsCeil{0.0f};
     std::atomic<bool> mResetRequested{false};
 
-    // Audio thread state.
-    FilterChain mCurLeft;
+    // Audio thread state isolated from control-plane atomics to avoid false sharing.
+    alignas(kCacheLineSize) FilterChain mCurLeft;
     FilterChain mCurRight;
     FilterChain mPrevLeft;
     FilterChain mPrevRight;
