@@ -42,13 +42,41 @@ double anchoredShelfFc(double fCornerHz, double shelfGainDb) {
     return fCornerHz / std::max(1e-3, sqrtA);
 }
 
+[[gnu::always_inline]] inline double mulAdd(double a, double b, double c) {
+#if defined(FP_FAST_FMA) || defined(__FP_FAST_FMA) || defined(__ARM_FEATURE_FMA) || defined(__FMA__)
+    return std::fma(a, b, c);
+#else
+    return a * b + c;
+#endif
+}
+
+[[gnu::always_inline]] inline double sumArray(const double* __restrict__ ptr, size_t n) {
+    // 4-way independent accumulators break serial FP add latency and SLP-vectorize on NEON/SSE.
+    double s0 = 0.0;
+    double s1 = 0.0;
+    double s2 = 0.0;
+    double s3 = 0.0;
+    size_t k = 0;
+    for (; k + 4 <= n; k += 4) {
+        s0 += ptr[k + 0];
+        s1 += ptr[k + 1];
+        s2 += ptr[k + 2];
+        s3 += ptr[k + 3];
+    }
+    double tail = 0.0;
+    for (; k < n; ++k) {
+        tail += ptr[k];
+    }
+    return ((s0 + s1) + (s2 + s3)) + tail;
+}
+
 [[gnu::always_inline]] inline double cubicTruePeak4x(double y0, double y1, double y2, double y3) {
     const double a = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
     const double b = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
     const double c = -0.5 * y0 + 0.5 * y2;
-    const double v1 = std::fabs(((a * 0.25 + b) * 0.25 + c) * 0.25 + y1);
-    const double v2 = std::fabs(((a * 0.50 + b) * 0.50 + c) * 0.50 + y1);
-    const double v3 = std::fabs(((a * 0.75 + b) * 0.75 + c) * 0.75 + y1);
+    const double v1 = std::fabs(mulAdd(mulAdd(mulAdd(a, 0.25, b), 0.25, c), 0.25, y1));
+    const double v2 = std::fabs(mulAdd(mulAdd(mulAdd(a, 0.50, b), 0.50, c), 0.50, y1));
+    const double v3 = std::fabs(mulAdd(mulAdd(mulAdd(a, 0.75, b), 0.75, c), 0.75, y1));
     return std::max(std::max(std::fabs(y1), std::fabs(y2)), std::max(v1, std::max(v2, v3)));
 }
 
@@ -465,11 +493,7 @@ template <bool kTruePeak, bool kUseRms, bool kUseRel>
             rmsBufPtr[lRmsPos] = sq;
             if (++lRmsPos == lRmsWin) [[unlikely]] {
                 lRmsPos = 0;
-                double acc = 0.0;
-                for (size_t k = 0; k < lRmsWin; ++k) {
-                    acc += rmsBufPtr[k];
-                }
-                lRmsSqSum = acc;
+                lRmsSqSum = sumArray(rmsBufPtr, lRmsWin);
             } else {
                 lRmsSqSum = std::max(0.0, lRmsSqSum + sq - oldSq);
             }
@@ -485,7 +509,7 @@ template <bool kTruePeak, bool kUseRms, bool kUseRel>
             if (g < lRelEnv) {
                 lRelEnv = g;
             } else if (lRelEnv < 1.0) {
-                lRelEnv = relCoef * lRelEnv + oneMinusRel * g;
+                lRelEnv = mulAdd(relCoef, lRelEnv, oneMinusRel * g);
                 if (lRelEnv > 1.0 - 1e-9 && g == 1.0) {
                     lRelEnv = 1.0;
                 }
@@ -537,11 +561,7 @@ template <bool kTruePeak, bool kUseRms, bool kUseRel>
         box1Ptr[lBox1Pos] = minGain;
         if (++lBox1Pos == lActiveM2) [[unlikely]] {
             lBox1Pos = 0;
-            double acc = 0.0;
-            for (size_t k = 0; k < lActiveM2; ++k) {
-                acc += box1Ptr[k];
-            }
-            lSum1 = acc;
+            lSum1 = sumArray(box1Ptr, lActiveM2);
         } else {
             lSum1 += minGain - old1;
         }
@@ -551,11 +571,7 @@ template <bool kTruePeak, bool kUseRms, bool kUseRel>
         box2Ptr[lBox2Pos] = avg1;
         if (++lBox2Pos == lActiveM2) [[unlikely]] {
             lBox2Pos = 0;
-            double acc = 0.0;
-            for (size_t k = 0; k < lActiveM2; ++k) {
-                acc += box2Ptr[k];
-            }
-            lSum2 = acc;
+            lSum2 = sumArray(box2Ptr, lActiveM2);
         } else {
             lSum2 += avg1 - old2;
         }
@@ -1344,26 +1360,44 @@ void SpeakerShaper::process(float* __restrict__ buffer, size_t frames,
             while (offset < frames) {
                 const size_t n = std::min(kChunk, frames - offset);
                 float* __restrict__ p = buffer + offset * stride;
-                for (size_t i = 0; i < n; ++i, p += stride) {
-                    const double rawL = static_cast<double>(p[0]);
-                    const double rawR = static_cast<double>(p[1]);
-                    maxInAbs = std::max(maxInAbs, std::max(std::fabs(rawL), std::fabs(rawR)));
-                    work[i][0] = rawL * scaleL;
-                    work[i][1] = rawR * scaleR;
+                if (stride == 2) [[likely]] {
+                    for (size_t i = 0; i < n; ++i) {
+                        const double rawL = static_cast<double>(p[i * 2 + 0]);
+                        const double rawR = static_cast<double>(p[i * 2 + 1]);
+                        maxInAbs = std::max(maxInAbs, std::max(std::fabs(rawL), std::fabs(rawR)));
+                        work[i][0] = rawL * scaleL;
+                        work[i][1] = rawR * scaleR;
+                    }
+                } else {
+                    for (size_t i = 0; i < n; ++i, p += stride) {
+                        const double rawL = static_cast<double>(p[0]);
+                        const double rawR = static_cast<double>(p[1]);
+                        maxInAbs = std::max(maxInAbs, std::max(std::fabs(rawL), std::fabs(rawR)));
+                        work[i][0] = rawL * scaleL;
+                        work[i][1] = rawR * scaleR;
+                    }
                 }
 
+                // Pre-negated a1/a2 + FMA break the y1 recurrence down to 1 single fmla.2d
+                // on the critical path (feedforward + na2*y2 executes in parallel with y1).
                 for (size_t s = 0; s < nShared; ++s) {
                     BiquadStage& sL = mCurLeft.stages[s];
                     BiquadStage& sR = mCurRight.stages[s];
-                    const double b0L = sL.b0, b1L = sL.b1, b2L = sL.b2, a1L = sL.a1, a2L = sL.a2;
-                    const double b0R = sR.b0, b1R = sR.b1, b2R = sR.b2, a1R = sR.a1, a2R = sR.a2;
+                    const double b0L = sL.b0, b1L = sL.b1, b2L = sL.b2;
+                    const double na1L = -sL.a1, na2L = -sL.a2;
+                    const double b0R = sR.b0, b1R = sR.b1, b2R = sR.b2;
+                    const double na1R = -sR.a1, na2R = -sR.a2;
                     double x1L = sL.x1, x2L = sL.x2, y1L = sL.y1, y2L = sL.y2;
                     double x1R = sR.x1, x2R = sR.x2, y1R = sR.y1, y2R = sR.y2;
                     for (size_t i = 0; i < n; ++i) {
                         const double inL = work[i][0];
                         const double inR = work[i][1];
-                        const double outL = b0L * inL + b1L * x1L + b2L * x2L - a1L * y1L - a2L * y2L;
-                        const double outR = b0R * inR + b1R * x1R + b2R * x2R - a1R * y1R - a2R * y2R;
+                        const double ffL = mulAdd(b0L, inL,
+                                mulAdd(b1L, x1L, mulAdd(b2L, x2L, na2L * y2L)));
+                        const double ffR = mulAdd(b0R, inR,
+                                mulAdd(b1R, x1R, mulAdd(b2R, x2R, na2R * y2R)));
+                        const double outL = mulAdd(na1L, y1L, ffL);
+                        const double outR = mulAdd(na1R, y1R, ffR);
                         x2L = x1L; x1L = inL; y2L = y1L; y1L = outL;
                         x2R = x1R; x1R = inR; y2R = y1R; y1R = outR;
                         work[i][0] = outL;
@@ -1375,11 +1409,13 @@ void SpeakerShaper::process(float* __restrict__ buffer, size_t frames,
 
                 for (size_t s = nShared; s < nL; ++s) {
                     BiquadStage& st = mCurLeft.stages[s];
-                    const double b0 = st.b0, b1 = st.b1, b2 = st.b2, a1 = st.a1, a2 = st.a2;
+                    const double b0 = st.b0, b1 = st.b1, b2 = st.b2;
+                    const double na1 = -st.a1, na2 = -st.a2;
                     double x1 = st.x1, x2 = st.x2, y1 = st.y1, y2 = st.y2;
                     for (size_t i = 0; i < n; ++i) {
                         const double in = work[i][0];
-                        const double out = b0 * in + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+                        const double ff = mulAdd(b0, in, mulAdd(b1, x1, mulAdd(b2, x2, na2 * y2)));
+                        const double out = mulAdd(na1, y1, ff);
                         x2 = x1; x1 = in; y2 = y1; y1 = out;
                         work[i][0] = out;
                     }
@@ -1387,11 +1423,13 @@ void SpeakerShaper::process(float* __restrict__ buffer, size_t frames,
                 }
                 for (size_t s = nShared; s < nR; ++s) {
                     BiquadStage& st = mCurRight.stages[s];
-                    const double b0 = st.b0, b1 = st.b1, b2 = st.b2, a1 = st.a1, a2 = st.a2;
+                    const double b0 = st.b0, b1 = st.b1, b2 = st.b2;
+                    const double na1 = -st.a1, na2 = -st.a2;
                     double x1 = st.x1, x2 = st.x2, y1 = st.y1, y2 = st.y2;
                     for (size_t i = 0; i < n; ++i) {
                         const double in = work[i][1];
-                        const double out = b0 * in + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+                        const double ff = mulAdd(b0, in, mulAdd(b1, x1, mulAdd(b2, x2, na2 * y2)));
+                        const double out = mulAdd(na1, y1, ff);
                         x2 = x1; x1 = in; y2 = y1; y1 = out;
                         work[i][1] = out;
                     }
@@ -1399,9 +1437,16 @@ void SpeakerShaper::process(float* __restrict__ buffer, size_t frames,
                 }
 
                 p = buffer + offset * stride;
-                for (size_t i = 0; i < n; ++i, p += stride) {
-                    p[0] = static_cast<float>(work[i][0]);
-                    p[1] = static_cast<float>(work[i][1]);
+                if (stride == 2) [[likely]] {
+                    for (size_t i = 0; i < n; ++i) {
+                        p[i * 2 + 0] = static_cast<float>(work[i][0]);
+                        p[i * 2 + 1] = static_cast<float>(work[i][1]);
+                    }
+                } else {
+                    for (size_t i = 0; i < n; ++i, p += stride) {
+                        p[0] = static_cast<float>(work[i][0]);
+                        p[1] = static_cast<float>(work[i][1]);
+                    }
                 }
                 lastL = static_cast<double>(static_cast<float>(work[n - 1][0]));
                 lastR = static_cast<double>(static_cast<float>(work[n - 1][1]));

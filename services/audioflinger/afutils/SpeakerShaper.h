@@ -155,9 +155,9 @@ private:
         std::array<float, kMaxLookahead> ring{};
         std::array<uint32_t, kMaxQueue> qIdx{};
         std::array<double, kMaxQueue> qVal{};
-        std::array<double, kMaxBoxcar> box1{};
-        std::array<double, kMaxBoxcar> box2{};
-        std::array<double, kMaxRmsWindow> rmsBuf{};
+        alignas(kCacheLineSize) std::array<double, kMaxBoxcar> box1{};
+        alignas(kCacheLineSize) std::array<double, kMaxBoxcar> box2{};
+        alignas(kCacheLineSize) std::array<double, kMaxRmsWindow> rmsBuf{};
         size_t pos = 0;
         uint32_t sampleIdx = 0;
         size_t qHead = 0;
@@ -277,22 +277,10 @@ private:
     std::atomic<float> mCtrlRmsCeil{0.0f};
     std::atomic<bool> mResetRequested{false};
 
-    // Audio thread state isolated from control-plane atomics to avoid false sharing.
+    // Hot RT audio-thread state isolated from control-plane atomics to avoid false sharing.
     alignas(kCacheLineSize) FilterChain mCurLeft;
     FilterChain mCurRight;
-    FilterChain mPrevLeft;
-    FilterChain mPrevRight;
-    ChannelLimiter mLimiterLeft;
-    ChannelLimiter mLimiterRight;
-
-    bool mCurBypassAll = true;
-    bool mCurUsedNorm = false;
-    bool mPrevUsedNorm = false;
-    float mCurSliderAmpl = -1.0f;
     double mCurInvSlider = 1.0;
-    double mPrevFadeInvSlider = 1.0;
-    bool mHasActiveTail = false;
-    size_t mSilentInputFrames = 0;
     double mCurLeftBassCeil = 0.0;
     double mCurLeftPeakCeil = 0.0;
     double mCurBassCeil = 0.0;
@@ -300,21 +288,34 @@ private:
     double mCurRmsCeil = 0.0;
     double mBassRelCoef = 1.0;
     double mGuardRelCoef = 1.0;
-    size_t mGuardLaFrames = 0;
-    size_t mLimiterDrainRemaining = 0;
     double mLastPreLimL = 0.0;
     double mLastPreLimR = 0.0;
-    double mPreDeclickL = 0.0;
-    double mPreDeclickR = 0.0;
-    bool mInitialized = false;
-    bool mPendingPreDeclick = false;
-    size_t mFadeRemaining = 0;
-    size_t mFadeTotal = 1;
-    size_t mPreDeclickRemaining = 0;
-    size_t mPreDeclickTotal = 1;
-
+    size_t mGuardLaFrames = 0;
+    size_t mSilentInputFrames = 0;
     uint32_t mLastAppliedSeq = 0;
     uint32_t mLastSampleRate = 0;
+    float mCurSliderAmpl = -1.0f;
+    bool mCurBypassAll = true;
+    bool mCurUsedNorm = false;
+    bool mHasActiveTail = false;
+    bool mInitialized = false;
+
+    // Cold RT transition-only state (only touched during brief crossfade / limiter drain).
+    double mPrevFadeInvSlider = 1.0;
+    double mPreDeclickL = 0.0;
+    double mPreDeclickR = 0.0;
+    size_t mFadeRemaining = 0;
+    size_t mFadeTotal = 1;
+    size_t mLimiterDrainRemaining = 0;
+    size_t mPreDeclickRemaining = 0;
+    size_t mPreDeclickTotal = 1;
+    bool mPrevUsedNorm = false;
+    bool mPendingPreDeclick = false;
+    FilterChain mPrevLeft;
+    FilterChain mPrevRight;
+
+    ChannelLimiter mLimiterLeft;
+    ChannelLimiter mLimiterRight;
 };
 
 } // namespace android
