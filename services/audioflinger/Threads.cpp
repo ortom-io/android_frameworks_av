@@ -94,6 +94,8 @@
 #include <utils/Trace.h>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <fcntl.h>
 #include <linux/futex.h>
 #include <math.h>
@@ -655,6 +657,167 @@ ThreadBase::ThreadBase(const sp<IAfThreadCallback>& afThreadCallback, audio_io_h
 {
     mThreadMetrics.logConstructor(getpid(), threadTypeToString(type), id);
     memset(&mPatch, 0, sizeof(struct audio_patch));
+    if (isOut) {
+        refreshSpeakerLeftCap();
+    }
+}
+
+static float readSpeakerFloatProp(const char* persistKey, const char* sysKey, float defaultVal)
+{
+    char value[PROPERTY_VALUE_MAX] = {};
+    if (property_get(persistKey, value, "") <= 0 &&
+            property_get(sysKey, value, "") <= 0) {
+        return defaultVal;
+    }
+    char *end = nullptr;
+    const float parsed = strtof(value, &end);
+    if (end == value || *end != '\0' || !std::isfinite(parsed)) {
+        return defaultVal;
+    }
+    return parsed;
+}
+
+static bool readSpeakerBoolProp(const char* persistKey, const char* sysKey, bool defaultVal)
+{
+    char value[PROPERTY_VALUE_MAX] = {};
+    if (property_get(persistKey, value, "") <= 0 &&
+            property_get(sysKey, value, "") <= 0) {
+        return defaultVal;
+    }
+    return strcmp(value, "1") == 0 || strcmp(value, "true") == 0;
+}
+
+static float computeSpeakerLeftCapAmpl()
+{
+    const float capDb = readSpeakerFloatProp(
+            "persist.audio.speaker_cap_left_db", "sys.audio.speaker_cap_left_db", 0.0f);
+    if (capDb >= 0.f) {
+        return GAIN_FLOAT_UNITY;
+    }
+    // Match android::Volume::DbToAmpl(decibels) = exp(decibels * 0.115129f).
+    return capDb <= -758.f ? 0.f : expf(capDb * 0.115129f);
+}
+
+void ThreadBase::refreshSpeakerLeftCap()
+{
+    if (!isOutput()) {
+        return;
+    }
+    mSpeakerLeftCapAmpl.store(computeSpeakerLeftCapAmpl(), std::memory_order_relaxed);
+    mSpeakerLeftMultiband.store(
+            readSpeakerBoolProp("persist.audio.speaker_cap_left_multiband",
+                                "sys.audio.speaker_cap_left_multiband", false),
+            std::memory_order_relaxed);
+    const float midDb = readSpeakerFloatProp(
+            "persist.audio.speaker_cap_mid_db", "sys.audio.speaker_cap_mid_db", 0.0f);
+    const float highDb = readSpeakerFloatProp(
+            "persist.audio.speaker_cap_high_db", "sys.audio.speaker_cap_high_db", 0.0f);
+    mSpeakerLeftMidCapDb.store(midDb, std::memory_order_relaxed);
+    mSpeakerLeftHighCapDb.store(highDb, std::memory_order_relaxed);
+    mSpeakerLeftFc1Hz.store(
+            readSpeakerFloatProp("persist.audio.speaker_cap_fc1_hz",
+                                 "sys.audio.speaker_cap_fc1_hz", 38.0f),
+            std::memory_order_relaxed);
+    mSpeakerLeftFc2Hz.store(
+            readSpeakerFloatProp("persist.audio.speaker_cap_fc2_hz",
+                                 "sys.audio.speaker_cap_fc2_hz", 225.0f),
+            std::memory_order_relaxed);
+    mSpeakerLeftFc2Q.store(
+            readSpeakerFloatProp("persist.audio.speaker_cap_fc2_q",
+                                 "sys.audio.speaker_cap_fc2_q", 0.70710678f),
+            std::memory_order_relaxed);
+    mSpeakerLoudness.store(
+            readSpeakerBoolProp("persist.audio.speaker_loudness",
+                                "sys.audio.speaker_loudness", false),
+            std::memory_order_relaxed);
+    mSpeakerLoudnessBassCapDb.store(
+            readSpeakerFloatProp("persist.audio.speaker_loudness_bass_db",
+                                 "sys.audio.speaker_loudness_bass_db", 0.0f),
+            std::memory_order_relaxed);
+    mSpeakerLoudnessFcHighHz.store(
+            readSpeakerFloatProp("persist.audio.speaker_loudness_fc_high_hz",
+                                 "sys.audio.speaker_loudness_fc_high_hz", 145.0f),
+            std::memory_order_relaxed);
+    mSpeakerLoudnessFcLowHz.store(
+            readSpeakerFloatProp("persist.audio.speaker_loudness_fc_low_hz",
+                                 "sys.audio.speaker_loudness_fc_low_hz", 54.0f),
+            std::memory_order_relaxed);
+    mSpeakerLoudnessRefDb.store(
+            readSpeakerFloatProp("persist.audio.speaker_loudness_ref_db",
+                                 "sys.audio.speaker_loudness_ref_db", -49.0f),
+            std::memory_order_relaxed);
+    mSpeakerLoudnessDipHz.store(
+            readSpeakerFloatProp("persist.audio.speaker_loudness_dip_hz",
+                                 "sys.audio.speaker_loudness_dip_hz", 0.0f),
+            std::memory_order_relaxed);
+    mSpeakerLoudnessDipDb.store(
+            readSpeakerFloatProp("persist.audio.speaker_loudness_dip_db",
+                                 "sys.audio.speaker_loudness_dip_db", 0.0f),
+            std::memory_order_relaxed);
+    mSpeakerLoudnessDipQ.store(
+            readSpeakerFloatProp("persist.audio.speaker_loudness_dip_q",
+                                 "sys.audio.speaker_loudness_dip_q", 1.8f),
+            std::memory_order_relaxed);
+    mSpeakerLoudnessDipStartDb.store(
+            readSpeakerFloatProp("persist.audio.speaker_loudness_dip_start_db",
+                                 "sys.audio.speaker_loudness_dip_start_db", -49.5f),
+            std::memory_order_relaxed);
+    mSpeakerLoudnessDipFullDb.store(
+            readSpeakerFloatProp("persist.audio.speaker_loudness_dip_full_db",
+                                 "sys.audio.speaker_loudness_dip_full_db", -52.5f),
+            std::memory_order_relaxed);
+    mSpeakerSubsonicHz.store(
+            readSpeakerFloatProp("persist.audio.speaker_subsonic_hz",
+                                 "sys.audio.speaker_subsonic_hz", 0.0f),
+            std::memory_order_relaxed);
+    const float orderF = readSpeakerFloatProp(
+            "persist.audio.speaker_subsonic_order",
+            "sys.audio.speaker_subsonic_order", 4.0f);
+    mSpeakerSubsonicOrder.store((orderF >= 3.5f) ? 4 : 2, std::memory_order_relaxed);
+    mSpeakerLeftSubsonicHz.store(
+            readSpeakerFloatProp("persist.audio.speaker_left_subsonic_hz",
+                                 "sys.audio.speaker_left_subsonic_hz", 0.0f),
+            std::memory_order_relaxed);
+    const float leftOrderF = readSpeakerFloatProp(
+            "persist.audio.speaker_left_subsonic_order",
+            "sys.audio.speaker_left_subsonic_order", 2.0f);
+    mSpeakerLeftSubsonicOrder.store((leftOrderF >= 3.5f) ? 4 : 2, std::memory_order_relaxed);
+    mSpeakerLeftBassCeil.store(
+            readSpeakerFloatProp("persist.audio.speaker_left_bass_ceil",
+                                 "sys.audio.speaker_left_bass_ceil", 0.0f),
+            std::memory_order_relaxed);
+    mSpeakerLeftPeakCeil.store(
+            readSpeakerFloatProp("persist.audio.speaker_left_peak_ceil",
+                                 "sys.audio.speaker_left_peak_ceil", 0.0f),
+            std::memory_order_relaxed);
+    mSpeakerBassCeil.store(
+            readSpeakerFloatProp("persist.audio.speaker_bass_ceil",
+                                 "sys.audio.speaker_bass_ceil", 0.0f),
+            std::memory_order_relaxed);
+    mSpeakerBassSplitHz.store(
+            readSpeakerFloatProp("persist.audio.speaker_bass_split_hz",
+                                 "sys.audio.speaker_bass_split_hz", 160.0f),
+            std::memory_order_relaxed);
+    mSpeakerPeakCeil.store(
+            readSpeakerFloatProp("persist.audio.speaker_peak_ceil",
+                                 "sys.audio.speaker_peak_ceil", 0.0f),
+            std::memory_order_relaxed);
+    mSpeakerRmsCeil.store(
+            readSpeakerFloatProp("persist.audio.speaker_rms_ceil",
+                                 "sys.audio.speaker_rms_ceil", 0.0f),
+            std::memory_order_relaxed);
+}
+
+float ThreadBase::getSpeakerLeftScale_l(float portVolume) const
+{
+    const float capAmpl = mSpeakerLeftCapAmpl.load(std::memory_order_relaxed);
+    if (capAmpl >= GAIN_FLOAT_UNITY || capAmpl <= 0.f || portVolume <= capAmpl) {
+        return 1.f;
+    }
+    if (outDeviceTypes_l().count(AUDIO_DEVICE_OUT_SPEAKER) == 0) {
+        return 1.f;
+    }
+    return capAmpl / portVolume;
 }
 
 ThreadBase::~ThreadBase()
@@ -815,6 +978,7 @@ status_t ThreadBase::sendCreateAudioPatchConfigEvent(
                                                         const struct audio_patch *patch,
                                                         audio_patch_handle_t *handle)
 {
+    refreshSpeakerLeftCap();
     audio_utils::lock_guard _l(mutex());
     sp<ConfigEvent> configEvent = (ConfigEvent *)new CreateAudioPatchConfigEvent(*patch, *handle);
     status_t status = sendConfigEvent_l(configEvent);
@@ -1092,6 +1256,41 @@ void ThreadBase::dumpBase_l(int fd, const Vector<String16>& /* args */)
     // Note: output device may be used by capture threads for effects such as AEC.
     dprintf(fd, "  Output devices: %s (%s)\n",
             dumpDeviceTypes(outDeviceTypes_l()).c_str(), toString(outDeviceTypes_l()).c_str());
+    const float capAmpl = mSpeakerLeftCapAmpl.load(std::memory_order_relaxed);
+    const bool multiband = mSpeakerLeftMultiband.load(std::memory_order_relaxed);
+    const bool loudness = mSpeakerLoudness.load(std::memory_order_relaxed);
+    const float subHz = mSpeakerSubsonicHz.load(std::memory_order_relaxed);
+    const float leftSubHz = mSpeakerLeftSubsonicHz.load(std::memory_order_relaxed);
+    const float leftBassCeil = mSpeakerLeftBassCeil.load(std::memory_order_relaxed);
+    const float leftPeakCeil = mSpeakerLeftPeakCeil.load(std::memory_order_relaxed);
+    const float bassCeil = mSpeakerBassCeil.load(std::memory_order_relaxed);
+    const float peakCeil = mSpeakerPeakCeil.load(std::memory_order_relaxed);
+    const float rmsCeil = mSpeakerRmsCeil.load(std::memory_order_relaxed);
+    if (isOutput() && (capAmpl < GAIN_FLOAT_UNITY || multiband || loudness || subHz > 0.0f ||
+            leftSubHz > 0.0f || leftBassCeil > 0.0f || leftPeakCeil > 0.0f ||
+            bassCeil > 0.0f || peakCeil > 0.0f || rmsCeil > 0.0f)) {
+        dprintf(fd, "  Speaker shaper: capAmpl=%f multiband=%d mid=%.1f high=%.1f fc=%.0f/%.0f "
+                "q2=%.2f loudness=%d bass=%.1f fcCorner=%.0f->%.0f ref=%.1f dip=%.1f@%.0fHz(Q%.1f) sub=%.0fHz(ord%d) "
+                "lSub=%.0fHz(ord%d) lCeil=%.2f/%.2f rCeil=%.2f/%.2f(split=%.0fHz,rms=%.3f)\n",
+                capAmpl, multiband ? 1 : 0,
+                mSpeakerLeftMidCapDb.load(std::memory_order_relaxed),
+                mSpeakerLeftHighCapDb.load(std::memory_order_relaxed),
+                mSpeakerLeftFc1Hz.load(std::memory_order_relaxed),
+                mSpeakerLeftFc2Hz.load(std::memory_order_relaxed),
+                mSpeakerLeftFc2Q.load(std::memory_order_relaxed),
+                loudness ? 1 : 0,
+                mSpeakerLoudnessBassCapDb.load(std::memory_order_relaxed),
+                mSpeakerLoudnessFcHighHz.load(std::memory_order_relaxed),
+                mSpeakerLoudnessFcLowHz.load(std::memory_order_relaxed),
+                mSpeakerLoudnessRefDb.load(std::memory_order_relaxed),
+                mSpeakerLoudnessDipDb.load(std::memory_order_relaxed),
+                mSpeakerLoudnessDipHz.load(std::memory_order_relaxed),
+                mSpeakerLoudnessDipQ.load(std::memory_order_relaxed),
+                subHz, mSpeakerSubsonicOrder.load(std::memory_order_relaxed),
+                leftSubHz, mSpeakerLeftSubsonicOrder.load(std::memory_order_relaxed),
+                leftBassCeil, leftPeakCeil, bassCeil, peakCeil,
+                mSpeakerBassSplitHz.load(std::memory_order_relaxed), rmsCeil);
+    }
     dprintf(fd, "  Input device: %#x (%s)\n",
             inDeviceType_l(), toString(inDeviceType_l()).c_str());
     dprintf(fd, "  Audio source: %d (%s)\n", mAudioSource, toString(mAudioSource).c_str());
@@ -2282,6 +2481,7 @@ bool ThreadBase::invalidateTracks_l(std::set<audio_port_handle_t>* portIds) {
 
 status_t ThreadBase::setPortsVolume(
         const std::vector<audio_port_handle_t>& portIds, float volume, bool muted) {
+    refreshSpeakerLeftCap();
     audio_utils::lock_guard _l(mutex());
     for (const auto& portId : portIds) {
         // we only consider active tracks because inactive tracks have volume updated
@@ -3017,6 +3217,7 @@ status_t PlaybackThread::addTrack_l(const sp<IAfTrack>& track)
         // buffers before playing. This is to ensure the client will
         // effectively get the latency it requested.
         if (track->isExternalTrack()) {
+            refreshSpeakerLeftCap();
             IAfTrackBase::track_state state = track->state();
             // Because the track is not on the ActiveTracks,
             // at this point, only the TrackHandle will be adding the track.
@@ -4367,14 +4568,15 @@ NO_THREAD_SAFETY_ANALYSIS  // manual locking of AudioFlinger
             // TODO use mSleepTimeUs == 0 as an additional condition.
             uint32_t mixerChannelCount = mEffectBufferValid ?
                         audio_channel_count_from_out_mask(mMixerChannelMask) : mChannelCount;
-            const bool canIdleDrainTail = !hasFastMixer() && !mStandby &&
+            const bool canIdleDrainShaper = !hasFastMixer() && !mStandby &&
                     (mType == MIXER || mType == DUPLICATING) &&
                     mMixerBufferEnabled && (mMixerBuffer != nullptr) &&
                     (mMixerBufferFormat == AUDIO_FORMAT_PCM_FLOAT) &&
                     !mMixerBufferValid && !mEffectBufferValid &&
                     !mHasDataCopiedToSinkBuffer && (mSleepTimeUs == 0) &&
-                    (fabsf(mLastMixedSampleL) > 1e-6f || fabsf(mLastMixedSampleR) > 1e-6f);
-            if (canIdleDrainTail) {
+                    (fabsf(mLastMixedSampleL) > 1e-6f || fabsf(mLastMixedSampleR) > 1e-6f ||
+                     mSpeakerShaper.needsIdleDrain());
+            if (canIdleDrainShaper) {
                 memset(mMixerBuffer, 0, mMixerBufferSize);
                 mMixerBufferValid = true;
                 mSeekTailDeclick = true;
@@ -4423,6 +4625,11 @@ NO_THREAD_SAFETY_ANALYSIS  // manual locking of AudioFlinger
                         // (not needed here).
                         mBalance.setBalance(mMasterBalance.load());
                         mBalance.process((float *)mMixerBuffer, mNormalFrameCount);
+                        if (mMixerBufferFormat == AUDIO_FORMAT_PCM_FLOAT) {
+                            mSpeakerShaper.process(
+                                    static_cast<float *>(mMixerBuffer), mNormalFrameCount,
+                                    mChannelCount, mSampleRate);
+                        }
                     }
                 } else {
                     mSeekTailDeclick = false;
@@ -4509,6 +4716,11 @@ NO_THREAD_SAFETY_ANALYSIS  // manual locking of AudioFlinger
                 // mBalance detects zero balance within the class for speed (not needed here).
                 mBalance.setBalance(mMasterBalance.load());
                 mBalance.process((float *)effectBuffer, mNormalFrameCount);
+                if (mEffectBufferFormat == AUDIO_FORMAT_PCM_FLOAT) {
+                    mSpeakerShaper.process(
+                            static_cast<float *>(effectBuffer), mNormalFrameCount,
+                            mChannelCount, mSampleRate);
+                }
             }
 
             // for SPATIALIZER thread, Move haptics channels from mEffectBuffer to
@@ -4977,26 +5189,31 @@ status_t PlaybackThread::getTimestamp_l(AudioTimestamp& timestamp)
 // All tracks attached to a mixer with flag VOIP_RX are tied to the same
 // stream type STREAM_VOICE_CALL so this will only change the HAL volume once even
 // if more than one track are active
-status_t PlaybackThread::handleVoipVolume_l(float* volume)
+bool PlaybackThread::handleVoipVolume_l(float portVolume, float* left, float* right)
 {
-    status_t result = NO_ERROR;
-    if ((mOutput->flags & AUDIO_OUTPUT_FLAG_VOIP_RX) != 0) {
-        if (*volume != mLeftVolFloat) {
-            result = mOutput->stream->setVolume(*volume, *volume);
-            // HAL can return INVALID_OPERATION if operation is not supported.
-            ALOGE_IF(result != OK && result != INVALID_OPERATION,
-                     "Error when setting output stream volume: %d", result);
-            if (result == NO_ERROR) {
-                mLeftVolFloat = *volume;
-            }
-        }
-        // if stream volume was successfully sent to the HAL, mLeftVolFloat == v here and we
-        // remove stream volume contribution from software volume.
-        if (mLeftVolFloat == *volume) {
-            *volume = 1.0f;
+    if ((mOutput->flags & AUDIO_OUTPUT_FLAG_VOIP_RX) == 0) {
+        return false;
+    }
+    const float targetLeft = *left * getSpeakerLeftScale_l(portVolume);
+    const float targetRight = *right;
+    if (targetLeft != mLeftVolFloat || targetRight != mRightVolFloat) {
+        const status_t result = mOutput->stream->setVolume(targetLeft, targetRight);
+        // HAL can return INVALID_OPERATION if operation is not supported.
+        ALOGE_IF(result != OK && result != INVALID_OPERATION,
+                 "Error when setting output stream volume: %d", result);
+        if (result == NO_ERROR) {
+            mLeftVolFloat = targetLeft;
+            mRightVolFloat = targetRight;
         }
     }
-    return result;
+    // if stream volume was successfully sent to the HAL, remove stream volume
+    // contribution from software volume.
+    if (mLeftVolFloat == targetLeft && mRightVolFloat == targetRight) {
+        *left = 1.0f;
+        *right = 1.0f;
+        return true;
+    }
+    return false;
 }
 
 status_t MixerThread::createAudioPatch_l(const struct audio_patch* patch,
@@ -5537,6 +5754,8 @@ void MixerThread::threadLoop_standby()
             sq->end(false /*didModify*/);
         }
     }
+    mLastSpeakerShaperSliderAmpl = -1.0f;
+    mSpeakerShaper.reset();
     PlaybackThread::threadLoop_standby();
 }
 
@@ -5666,6 +5885,20 @@ void MixerThread::threadLoop_sleepTime()
 }
 
 // prepareTracks_l() must be called with ThreadBase::mutex() held
+void MixerThread::applyTrackSpeakerLeftCap_l(bool multibandCap, float portVolume,
+                                              float sliderAmpl, bool internalMute, float* leftVol,
+                                              bool* hasCpuSpeakerTrack,
+                                              float* maxCpuSpeakerSliderAmpl) const
+{
+    if (!internalMute && sliderAmpl > 0.f) {
+        *hasCpuSpeakerTrack = true;
+        *maxCpuSpeakerSliderAmpl = std::max(*maxCpuSpeakerSliderAmpl, sliderAmpl);
+    }
+    if (!multibandCap) {
+        *leftVol *= getSpeakerLeftScale_l(portVolume);
+    }
+}
+
 static void resetMixerTrackVolumeToZero(AudioMixer* mixer, int trackId) {
     float zeroVol = 0.0f;
     mixer->setParameter(trackId, AudioMixer::VOLUME, AudioMixer::VOLUME0, &zeroVol);
@@ -5760,6 +5993,9 @@ PlaybackThread::mixer_state MixerThread::prepareTracks_l(
     // implicit nested scope for variable capture
 
     bool noFastHapticTrack = true;
+    const bool multibandCap = mSpeakerLeftMultiband.load(std::memory_order_relaxed);
+    float maxCpuSpeakerSliderAmpl = 0.0f;
+    bool hasCpuSpeakerTrack = false;
     for (const auto& t : mActivePlaybackTracksView) {
         // this const just means the local variable doesn't change
         IAfTrack* const track = t.get();
@@ -5932,14 +6168,17 @@ PlaybackThread::mixer_state MixerThread::prepareTracks_l(
                 if (amn) {
                     track->maybeLogPlaybackHardening(*amn);
                 }
-                handleVoipVolume_l(&volume);
+                const float portVolume = track->getPortVolume();
+                float voipLeft = volume;
+                float voipRight = volume;
+                const bool voipHandledByHal =
+                        handleVoipVolume_l(portVolume, &voipLeft, &voipRight);
 
                 // cache the combined master volume and stream type volume for fast mixer; this
                 // lacks any synchronization or barrier so VolumeProvider may read a stale value
                 const float vh = track->getVolumeHandler()->getVolume(
                     proxy->framesReleased()).first;
-                volume *= vh;
-                track->setCachedVolume(volume);
+                track->setCachedVolume(voipRight * vh);
                 gain_minifloat_packed_t vlr = proxy->getVolumeLR();
                 float vlf = float_from_gain(gain_minifloat_unpack_left(vlr));
                 float vrf = float_from_gain(gain_minifloat_unpack_right(vlr));
@@ -5949,12 +6188,12 @@ PlaybackThread::mixer_state MixerThread::prepareTracks_l(
                     if (com_android_media_audio_ring_my_car()) {
                         portMute = track->canBypassMute()
                                    ? false
-                                   : track->getPortVolume() == 0.f;
+                                   : portVolume == 0.f;
                         portVolumeMute = track->canBypassMute()
                                          ? false
                                          : track->getPortMute();
                     } else {
-                        portMute = track->getPortVolume() == 0.f;
+                        portMute = portVolume == 0.f;
                         portVolumeMute = track->getPortMute();
                     }
                     bool restricted = track->isPlaybackRestrictedControl();
@@ -5972,8 +6211,13 @@ PlaybackThread::mixer_state MixerThread::prepareTracks_l(
                                            /*muteFromPortVolume*/ portVolumeMute,
                                            /*muteFromOpAudioControl*/ restricted});
                 }
-                vlf *= volume;
-                vrf *= volume;
+                vlf *= voipLeft * vh;
+                vrf *= voipRight * vh;
+                if (!voipHandledByHal) {
+                    applyTrackSpeakerLeftCap_l(multibandCap, portVolume, voipRight,
+                                               track->getInternalMute(), &vlf,
+                                               &hasCpuSpeakerTrack, &maxCpuSpeakerSliderAmpl);
+                }
 
                 if (track->getInternalMute()) {
                     vlf = 0.f;
@@ -6127,7 +6371,7 @@ PlaybackThread::mixer_state MixerThread::prepareTracks_l(
                     mSeekTailDeclick = true;
                 }
                 mAudioMixer->setParameter(trackId, AudioMixer::RESAMPLE, AudioMixer::RESET, NULL);
-                mLeftVolFloat = -1.0;
+                mLeftVolFloat = mRightVolFloat = -1.0;
             // FIXME should not make a decision based on mServer
             } else if (cblk->mServer != 0) {
                 // If the track is stopped before the first frame was mixed,
@@ -6160,7 +6404,9 @@ PlaybackThread::mixer_state MixerThread::prepareTracks_l(
                 }
             }
 
-            handleVoipVolume_l(&v);
+            const float portVolume = track->getPortVolume();
+            float vRight = v;
+            const bool voipHandledByHal = handleVoipVolume_l(portVolume, &v, &vRight);
             const auto amn = mAfThreadCallback->getAudioManagerNative();
             if (amn) {
                 track->maybeLogPlaybackHardening(*amn);
@@ -6216,7 +6462,12 @@ PlaybackThread::mixer_state MixerThread::prepareTracks_l(
                 }
                 // now apply the master volume and stream type volume and shaper volume
                 vlf *= v * vh;
-                vrf *= v * vh;
+                vrf *= vRight * vh;
+                if (!voipHandledByHal) {
+                    applyTrackSpeakerLeftCap_l(multibandCap, portVolume, vRight,
+                                               track->getInternalMute(), &vlf,
+                                               &hasCpuSpeakerTrack, &maxCpuSpeakerSliderAmpl);
+                }
                 // assuming master volume and stream type volume each go up to 1.0,
                 // then derive vl and vr as U8.24 versions for the effect chain
                 const float scaleto8_24 = MAX_GAIN_INT * MAX_GAIN_INT;
@@ -6230,7 +6481,7 @@ PlaybackThread::mixer_state MixerThread::prepareTracks_l(
                     sendLevel = MAX_GAIN_INT;
                 }
                 // vaf is represented as [0.0, 1.0] float by rescaling sendLevel
-                vaf = v * sendLevel * (1. / MAX_GAIN_INT);
+                vaf = vRight * sendLevel * (1. / MAX_GAIN_INT);
             }
 
             if (track->getInternalMute()) {
@@ -6571,6 +6822,51 @@ PlaybackThread::mixer_state MixerThread::prepareTracks_l(
     if (fastTracks > 0) {
         mixerStatus = MIXER_TRACKS_READY;
     }
+
+    float shaperSliderAmpl = -1.0f;
+    SpeakerShaper::Config shaperConfig;
+    const bool loudnessEnabled = mSpeakerLoudness.load(std::memory_order_relaxed);
+    const bool onSpeaker = outDeviceTypes_l().count(AUDIO_DEVICE_OUT_SPEAKER) > 0;
+    if (!onSpeaker) {
+        mLastSpeakerShaperSliderAmpl = -1.0f;
+    } else if (hasCpuSpeakerTrack) {
+        mLastSpeakerShaperSliderAmpl = maxCpuSpeakerSliderAmpl;
+    }
+    if (onSpeaker && (hasCpuSpeakerTrack || mLastSpeakerShaperSliderAmpl > 0.0f)) {
+        shaperSliderAmpl = hasCpuSpeakerTrack
+                ? maxCpuSpeakerSliderAmpl
+                : mLastSpeakerShaperSliderAmpl;
+        shaperConfig.multibandCap = multibandCap;
+        shaperConfig.midCapDb = mSpeakerLeftMidCapDb.load(std::memory_order_relaxed);
+        shaperConfig.highCapDb = mSpeakerLeftHighCapDb.load(std::memory_order_relaxed);
+        shaperConfig.fc1BaseHz = mSpeakerLeftFc1Hz.load(std::memory_order_relaxed);
+        shaperConfig.fc2BaseHz = mSpeakerLeftFc2Hz.load(std::memory_order_relaxed);
+        shaperConfig.fc2Q = mSpeakerLeftFc2Q.load(std::memory_order_relaxed);
+        shaperConfig.loudnessEnabled = loudnessEnabled;
+        shaperConfig.loudnessBassCapDb = mSpeakerLoudnessBassCapDb.load(std::memory_order_relaxed);
+        shaperConfig.loudnessFcHighHz = mSpeakerLoudnessFcHighHz.load(std::memory_order_relaxed);
+        shaperConfig.loudnessFcLowHz = mSpeakerLoudnessFcLowHz.load(std::memory_order_relaxed);
+        shaperConfig.loudnessRefDb = mSpeakerLoudnessRefDb.load(std::memory_order_relaxed);
+        shaperConfig.loudnessLowVolDipHz = mSpeakerLoudnessDipHz.load(std::memory_order_relaxed);
+        shaperConfig.loudnessLowVolDipDb = mSpeakerLoudnessDipDb.load(std::memory_order_relaxed);
+        shaperConfig.loudnessLowVolDipQ = mSpeakerLoudnessDipQ.load(std::memory_order_relaxed);
+        shaperConfig.loudnessLowVolDipStartDb =
+                mSpeakerLoudnessDipStartDb.load(std::memory_order_relaxed);
+        shaperConfig.loudnessLowVolDipFullDb =
+                mSpeakerLoudnessDipFullDb.load(std::memory_order_relaxed);
+        shaperConfig.subsonicHz = mSpeakerSubsonicHz.load(std::memory_order_relaxed);
+        shaperConfig.subsonicOrder = mSpeakerSubsonicOrder.load(std::memory_order_relaxed);
+        shaperConfig.leftSubsonicHz = mSpeakerLeftSubsonicHz.load(std::memory_order_relaxed);
+        shaperConfig.leftSubsonicOrder = mSpeakerLeftSubsonicOrder.load(std::memory_order_relaxed);
+        shaperConfig.leftBassCeil = mSpeakerLeftBassCeil.load(std::memory_order_relaxed);
+        shaperConfig.leftPeakCeil = mSpeakerLeftPeakCeil.load(std::memory_order_relaxed);
+        shaperConfig.bassCeil = mSpeakerBassCeil.load(std::memory_order_relaxed);
+        shaperConfig.bassSplitHz = mSpeakerBassSplitHz.load(std::memory_order_relaxed);
+        shaperConfig.peakCeil = mSpeakerPeakCeil.load(std::memory_order_relaxed);
+        shaperConfig.rmsCeil = mSpeakerRmsCeil.load(std::memory_order_relaxed);
+    }
+    setSpeakerShaperParams(shaperSliderAmpl, shaperConfig);
+
     return mixerStatus;
 }
 
@@ -6969,6 +7265,7 @@ void DirectOutputThread::processVolume_l(const sp<IAfTrack>& track, bool lastTra
             left *= mMasterBalanceLeft; // DirectOutputThread balance applied as track volume
             right *= mMasterBalanceRight;
         }
+        left *= getSpeakerLeftScale_l(typeVolume);
     }
     if (amn) {
         bool portMute = false;
@@ -10638,6 +10935,7 @@ MmapThread::MmapThread(
       mPortId(AUDIO_PORT_HANDLE_NONE),
       mHalStream(stream), mHalDevice(hwDev->hwDevice()), mAudioHwDev(hwDev),
       mHalVolFloat(-1.0f), // Initialize to illegal value so it always gets set properly later.
+      mHalLeftVolFloat(-1.0f),
       mNoCallbackWarningCount(0)
 {
     mStandby = true;
@@ -10910,6 +11208,7 @@ status_t MmapThread::startTrack(audio_port_handle_t portId)
     if (isOutput()) {
         // force volume update when a new track is added
         mHalVolFloat = -1.0f;
+        mHalLeftVolFloat = -1.0f;
     } else {
         const bool silenced = isClientSilenced_l(portId);
         track->asIAfMmapTrack()->setSilenced_l(silenced);
@@ -11644,6 +11943,7 @@ void MmapPlaybackThread::processVolume_l()
 NO_THREAD_SAFETY_ANALYSIS // access of track->processMuteEvent
 {
     float volume = 0;
+    float portVolume = 0;
     if (!mMasterMute) {
         // All mmap tracks are declared with the same audio attributes to the audio policy
         // manager. Hence, they follow the same routing / volume group. Any change of volume
@@ -11654,7 +11954,8 @@ NO_THREAD_SAFETY_ANALYSIS // access of track->processMuteEvent
             if (track->getPortMute()) {
                 volume = 0;
             } else {
-                volume = mMasterVolume * track->getPortVolume();
+                portVolume = track->getPortVolume();
+                volume = mMasterVolume * portVolume;
             }
         }
     }
@@ -11672,28 +11973,35 @@ NO_THREAD_SAFETY_ANALYSIS // access of track->processMuteEvent
         }
     }
 
-    if (volume != mHalVolFloat) {
+    float left = volume * getSpeakerLeftScale_l(portVolume);
+    float right = volume;
+
+    if (left != mHalLeftVolFloat || right != mHalVolFloat) {
         // Convert volumes from float to 8.24
-        uint32_t vol = (uint32_t)(volume * (1 << 24));
+        uint32_t volLeft = (uint32_t)(left * (1 << 24));
+        uint32_t volRight = (uint32_t)(right * (1 << 24));
 
         // Delegate volume control to effect in track effect chain if needed
         // only one effect chain can be present on DirectOutputThread, so if
         // there is one, the track is connected to it
         if (!mEffectChains.empty()) {
-            mEffectChains[0]->setVolume(&vol, &vol);
-            volume = (float)vol / (1 << 24);
+            mEffectChains[0]->setVolume(&volLeft, &volRight);
+            left = (float)volLeft / (1 << 24);
+            right = (float)volRight / (1 << 24);
         }
         // Try to use HW volume control and fall back to SW control if not implemented
-        if (mOutput->stream->setVolume(volume, volume) == NO_ERROR) {
-            mHalVolFloat = volume; // HW volume control worked, so update value.
+        if (mOutput->stream->setVolume(left, right) == NO_ERROR) {
+            mHalLeftVolFloat = left;
+            mHalVolFloat = right; // HW volume control worked, so update value.
             mNoCallbackWarningCount = 0;
         } else {
             sp<media::IMmapStreamCallback> callback = mCallback.promote();
             if (callback != 0) {
-                mHalVolFloat = volume; // SW volume control worked, so update value.
+                mHalLeftVolFloat = left;
+                mHalVolFloat = right; // SW volume control worked, so update value.
                 mNoCallbackWarningCount = 0;
                 mutex().unlock();
-                callback->onVolumeChanged(volume);
+                callback->onVolumeChanged(right);
                 mutex().lock();
             } else {
                 if (mNoCallbackWarningCount < kMaxNoCallbackWarnings) {
@@ -11932,7 +12240,7 @@ void MmapPlaybackThread::stopMelComputation()
 void MmapPlaybackThread::dumpInternals_l(int fd, const Vector<String16>& args)
 {
     MmapThread::dumpInternals_l(fd, args);
-    dprintf(fd, "  HAL volume: %f", mHalVolFloat);
+    dprintf(fd, "  HAL volume: %f (left %f)", mHalVolFloat, mHalLeftVolFloat);
     dprintf(fd, "\n");
     dprintf(fd, "  Master volume: %f Master mute %d\n", mMasterVolume, mMasterMute);
     dprintf(fd, "  TimerQueueCallbacks: %d\n", mTimerQueueCallbacks.load());

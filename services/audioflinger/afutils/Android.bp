@@ -40,6 +40,7 @@ cc_library {
         "BufLog.cpp",
         "NBAIO_Tee.cpp",
         "PropertyUtils.cpp",
+        "SpeakerShaper.cpp",
         "Vibrator.cpp",
     ],
 

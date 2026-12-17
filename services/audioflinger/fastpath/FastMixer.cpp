@@ -94,6 +94,7 @@ void FastMixer::onIdle()
 {
     mPreIdle = *(const FastMixerState *)mCurrent;
     mCurrent = &mPreIdle;
+    mSpeakerShaper.reset();
 }
 
 void FastMixer::onExit()
@@ -430,6 +431,16 @@ void FastMixer::onWork()
         // mBalance detects zero balance within the class for speed (not needed here).
         mBalance.setBalance(mMasterBalance.load());
         mBalance.process((float *)mMixerBuffer, frameCount);
+        if (mMixerBufferFormat == AUDIO_FORMAT_PCM_FLOAT &&
+                (mMixerBufferState != ZEROED || mSpeakerShaper.needsIdleDrain())) {
+            mSpeakerShaper.process(
+                    static_cast<float *>(mMixerBuffer), frameCount,
+                    mAudioChannelCount, mSampleRate);
+            if (mMixerBufferState == ZEROED) {
+                // Shaper may have written a filter/lookahead tail into the zeroed buffer.
+                mMixerBufferState = MIXED;
+            }
+        }
 
         // prepare the buffer used to write to sink
         void *buffer = mSinkBuffer != nullptr ? mSinkBuffer : mMixerBuffer;

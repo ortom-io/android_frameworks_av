@@ -26,6 +26,7 @@
 #include <android/os/IPowerManager.h>
 #include <afutils/AudioWatchdog.h>
 #include <afutils/NBAIO_Tee.h>
+#include <afutils/SpeakerShaper.h>
 #include <audio_utils/Balance.h>
 #include <audio_utils/CommandThread.h>
 #include <audio_utils/SimpleLog.h>
@@ -764,6 +765,33 @@ protected:
     // NO_THREAD_SAFETY_ANALYSIS  GUARDED_BY(mutex())
                 audio_utils::Statistics<double> mLatencyMs{0.995 /* alpha */};
                 audio_utils::Statistics<double> mMonopipePipeDepthStats{0.999 /* alpha */};
+    std::atomic<float> mSpeakerLeftCapAmpl{GAIN_FLOAT_UNITY};
+    std::atomic<bool> mSpeakerLeftMultiband{false};
+    std::atomic<float> mSpeakerLeftMidCapDb{0.0f};
+    std::atomic<float> mSpeakerLeftHighCapDb{0.0f};
+    std::atomic<float> mSpeakerLeftFc1Hz{38.0f};
+    std::atomic<float> mSpeakerLeftFc2Hz{225.0f};
+    std::atomic<float> mSpeakerLeftFc2Q{0.70710678f};
+    std::atomic<bool> mSpeakerLoudness{false};
+    std::atomic<float> mSpeakerLoudnessBassCapDb{0.0f};
+    std::atomic<float> mSpeakerLoudnessFcHighHz{145.0f};
+    std::atomic<float> mSpeakerLoudnessFcLowHz{54.0f};
+    std::atomic<float> mSpeakerLoudnessRefDb{-49.0f};
+    std::atomic<float> mSpeakerLoudnessDipHz{0.0f};
+    std::atomic<float> mSpeakerLoudnessDipDb{0.0f};
+    std::atomic<float> mSpeakerLoudnessDipQ{1.8f};
+    std::atomic<float> mSpeakerLoudnessDipStartDb{-49.5f};
+    std::atomic<float> mSpeakerLoudnessDipFullDb{-52.5f};
+    std::atomic<float> mSpeakerSubsonicHz{0.0f};
+    std::atomic<int32_t> mSpeakerSubsonicOrder{4};
+    std::atomic<float> mSpeakerLeftSubsonicHz{0.0f};
+    std::atomic<int32_t> mSpeakerLeftSubsonicOrder{2};
+    std::atomic<float> mSpeakerLeftBassCeil{0.0f};
+    std::atomic<float> mSpeakerLeftPeakCeil{0.0f};
+    std::atomic<float> mSpeakerBassCeil{0.0f};
+    std::atomic<float> mSpeakerBassSplitHz{160.0f};
+    std::atomic<float> mSpeakerPeakCeil{0.0f};
+    std::atomic<float> mSpeakerRmsCeil{0.0f};
 
                 // Save the last count when we delivered statistics to mediametrics.
                 int64_t                 mLastRecordedTimestampVerifierN = 0;
@@ -1072,6 +1100,14 @@ protected:
     void dumpEffectChains_l(int fd, const Vector<String16>& args) REQUIRES(mutex());
 
 protected:
+    /** Refresh cached speaker left-channel cap amplitude from audio properties. */
+    void refreshSpeakerLeftCap();
+    /**
+     * Compute left-channel multiplier in (0, 1] when active output includes SPEAKER
+     * and stream slider gain (portVolume) exceeds the configured cap threshold.
+     */
+    float getSpeakerLeftScale_l(float portVolume) const REQUIRES(mutex());
+
     AudioStreamIn* mInput = nullptr; // NO_THREAD_SAFETY_ANALYSIS
     AudioStreamOut* mOutput = nullptr; // NO_THREAD_SAFETY_ANALYSIS
 
@@ -1145,7 +1181,7 @@ protected:
             REQUIRES(mutex(), ThreadBase_ThreadLoop) = 0;
 
     void removeTracks_l(const std::vector<sp<IAfTrackBase>>& tracksToRemove) REQUIRES(mutex());
-    status_t handleVoipVolume_l(float *volume) REQUIRES(mutex());
+    bool handleVoipVolume_l(float portVolume, float *left, float *right) REQUIRES(mutex());
 
     // StreamOutHalInterfaceCallback implementation
     virtual     void        onWriteReady();
@@ -1553,9 +1589,14 @@ protected:
     float                           mMasterVolume;
     std::atomic<float>              mMasterBalance{};
     audio_utils::Balance            mBalance;
+    SpeakerShaper                   mSpeakerShaper;
     float                           mLastMixedSampleL = 0.0f;
     float                           mLastMixedSampleR = 0.0f;
     bool                            mSeekTailDeclick = false;
+    virtual void setSpeakerShaperParams(float sliderAmpl,
+                                        const SpeakerShaper::Config& config) {
+        mSpeakerShaper.setParams(sliderAmpl, config);
+    }
     int                             mNumWrites;
     int                             mNumDelayedWrites;
     bool                            mInWrite;
@@ -1820,9 +1861,25 @@ protected:
                                }
                            }
 
+    void setSpeakerShaperParams(float sliderAmpl,
+                                const SpeakerShaper::Config& config) final {
+                               if (mFastMixer != nullptr) {
+                                   mFastMixer->setSpeakerShaper(sliderAmpl, config);
+                               } else {
+                                   PlaybackThread::setSpeakerShaperParams(sliderAmpl, config);
+                               }
+                           }
+
+    void applyTrackSpeakerLeftCap_l(bool multibandCap, float portVolume,
+                                    float sliderAmpl, bool internalMute, float* leftVol,
+                                    bool* hasCpuSpeakerTrack,
+                                    float* maxCpuSpeakerSliderAmpl) const REQUIRES(mutex());
+
     void updateHalSupportedLatencyModes_l() REQUIRES(mutex());
     void onHalLatencyModesChanged_l() override REQUIRES(mutex());
     void setHalLatencyMode_l() override REQUIRES(mutex());
+
+    float mLastSpeakerShaperSliderAmpl = -1.0f;
 };
 
 class DirectOutputThread : public PlaybackThread, public virtual IAfDirectOutputThread {
@@ -2458,6 +2515,7 @@ class MmapThread : public ThreadBase, public virtual IAfMmapThread
     ContainerView<decltype(mActiveTracks), sp<IAfMmapTrack>>
             mActiveMmapTracksView GUARDED_BY(mutex()) {mActiveTracks};
     float mHalVolFloat GUARDED_BY(mutex());
+    float mHalLeftVolFloat GUARDED_BY(mutex());
     std::map<audio_port_handle_t, bool> mClientSilencedStates GUARDED_BY(mutex());
 
     int32_t mNoCallbackWarningCount GUARDED_BY(mutex());
