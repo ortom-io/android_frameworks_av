@@ -4367,6 +4367,18 @@ NO_THREAD_SAFETY_ANALYSIS  // manual locking of AudioFlinger
             // TODO use mSleepTimeUs == 0 as an additional condition.
             uint32_t mixerChannelCount = mEffectBufferValid ?
                         audio_channel_count_from_out_mask(mMixerChannelMask) : mChannelCount;
+            const bool canIdleDrainTail = !hasFastMixer() && !mStandby &&
+                    (mType == MIXER || mType == DUPLICATING) &&
+                    mMixerBufferEnabled && (mMixerBuffer != nullptr) &&
+                    (mMixerBufferFormat == AUDIO_FORMAT_PCM_FLOAT) &&
+                    !mMixerBufferValid && !mEffectBufferValid &&
+                    !mHasDataCopiedToSinkBuffer && (mSleepTimeUs == 0) &&
+                    (fabsf(mLastMixedSampleL) > 1e-6f || fabsf(mLastMixedSampleR) > 1e-6f);
+            if (canIdleDrainTail) {
+                memset(mMixerBuffer, 0, mMixerBufferSize);
+                mMixerBufferValid = true;
+                mSeekTailDeclick = true;
+            }
             if (mMixerBufferValid && (mEffectBufferValid || !mHasDataCopiedToSinkBuffer)) {
                 void *buffer = mEffectBufferValid ? mEffectBuffer : mSinkBuffer;
                 audio_format_t format = mEffectBufferValid ? mEffectBufferFormat : mFormat;
@@ -4374,6 +4386,29 @@ NO_THREAD_SAFETY_ANALYSIS  // manual locking of AudioFlinger
                 // Apply mono blending and balancing if the effect buffer is not valid. Otherwise,
                 // do these processes after effects are applied.
                 if (!mEffectBufferValid) {
+                    if (!hasFastMixer() && (mMixerBufferFormat == AUDIO_FORMAT_PCM_FLOAT) &&
+                            (mNormalFrameCount > 0) && (mChannelCount >= 2)) {
+                        float* const mixBuf = static_cast<float*>(mMixerBuffer);
+                        if (mSeekTailDeclick &&
+                                (fabsf(mLastMixedSampleL) > 1e-6f ||
+                                 fabsf(mLastMixedSampleR) > 1e-6f)) {
+                            const size_t fadeFrames = std::clamp<size_t>(
+                                    mSampleRate / 100, 1, mNormalFrameCount);
+                            for (size_t i = 0; i < fadeFrames; ++i) {
+                                const float w = static_cast<float>(fadeFrames - i) /
+                                        static_cast<float>(fadeFrames + 1);
+                                mixBuf[i * mixerChannelCount + 0] += mLastMixedSampleL * w;
+                                mixBuf[i * mixerChannelCount + 1] += mLastMixedSampleR * w;
+                            }
+                        }
+                        mSeekTailDeclick = false;
+                        const size_t lastIdx = (mNormalFrameCount - 1) * mixerChannelCount;
+                        mLastMixedSampleL = mixBuf[lastIdx + 0];
+                        mLastMixedSampleR = mixBuf[lastIdx + 1];
+                    } else {
+                        mSeekTailDeclick = false;
+                    }
+
                     // mono blend occurs for mixer threads only (not direct or offloaded)
                     // and is handled here if we're going directly to the sink.
                     if (requireMonoBlend()) {
@@ -4389,6 +4424,8 @@ NO_THREAD_SAFETY_ANALYSIS  // manual locking of AudioFlinger
                         mBalance.setBalance(mMasterBalance.load());
                         mBalance.process((float *)mMixerBuffer, mNormalFrameCount);
                     }
+                } else {
+                    mSeekTailDeclick = false;
                 }
 
                 memcpy_by_audio_format(buffer, format, mMixerBuffer, mMixerBufferFormat,
@@ -5535,6 +5572,9 @@ void PlaybackThread::threadLoop_standby()
         mCallbackThread->setDraining(mDrainSequence);
     }
     mHwPaused = false;
+    mLastMixedSampleL = 0.0f;
+    mLastMixedSampleR = 0.0f;
+    mSeekTailDeclick = false;
     setHalLatencyMode_l();
 }
 
@@ -5626,6 +5666,12 @@ void MixerThread::threadLoop_sleepTime()
 }
 
 // prepareTracks_l() must be called with ThreadBase::mutex() held
+static void resetMixerTrackVolumeToZero(AudioMixer* mixer, int trackId) {
+    float zeroVol = 0.0f;
+    mixer->setParameter(trackId, AudioMixer::VOLUME, AudioMixer::VOLUME0, &zeroVol);
+    mixer->setParameter(trackId, AudioMixer::VOLUME, AudioMixer::VOLUME1, &zeroVol);
+}
+
 PlaybackThread::mixer_state MixerThread::prepareTracks_l(
         std::vector<sp<IAfTrackBase>>* tracksToRemove)
 {
@@ -6018,6 +6064,14 @@ PlaybackThread::mixer_state MixerThread::prepareTracks_l(
             minFrames = desiredFrames;
         }
 
+        if (track->fillingStatus() == IAfTrack::FS_FILLING) {
+            // Execute any pending client flush before framesReady()/isReady()
+            // so stale pre-flush frames cannot prematurely trigger FS_FILLED.
+            AudioTrackServerProxy::Buffer buf;
+            buf.mFrameCount = 1;
+            (void) track->audioTrackServerProxy()->obtainBuffer(&buf, true /*ackFlush*/);
+        }
+
         size_t framesReady = track->framesReady();
         if (ATRACE_ENABLED()) [[unlikely]] {
             ATRACE_INT(std::string(AUDIO_TRACE_PREFIX_AUDIO_TRACK_NRDY)
@@ -6054,12 +6108,23 @@ PlaybackThread::mixer_state MixerThread::prepareTracks_l(
             if (track->fillingStatus() == IAfTrack::FS_FILLED) {
                 // no ramp for the first volume setting
                 track->fillingStatus() = IAfTrack::FS_ACTIVE;
-                if (track->state() == IAfTrackBase::RESUMING) {
+                track->setResetDone(false);
+                const bool resumingFromPause = (track->state() == IAfTrackBase::RESUMING);
+                const bool resumingAfterFlushOrStop =
+                        !resumingFromPause && (cblk->mServer != 0) &&
+                        (track->sharedBuffer() == 0);
+                if (resumingFromPause) {
                     track->setState(IAfTrackBase::ACTIVE);
                     // If a new track is paused immediately after start, do not ramp on resume.
                     if (cblk->mServer != 0) {
                         param = AudioMixer::RAMP_VOLUME;
                     }
+                } else if (resumingAfterFlushOrStop) {
+                    // Restarted after flush()/seek()/stop(): reset prev volume to 0 so
+                    // AudioMixer ramps up smoothly even when resuming mid-wave.
+                    resetMixerTrackVolumeToZero(mAudioMixer, trackId);
+                    param = AudioMixer::RAMP_VOLUME;
+                    mSeekTailDeclick = true;
                 }
                 mAudioMixer->setParameter(trackId, AudioMixer::RESAMPLE, AudioMixer::RESET, NULL);
                 mLeftVolFloat = -1.0;
@@ -6377,6 +6442,9 @@ PlaybackThread::mixer_state MixerThread::prepareTracks_l(
                     mixerStatus = MIXER_TRACKS_ENABLED;
                 }
             }
+            if (track->sharedBuffer() == 0) {
+                resetMixerTrackVolumeToZero(mAudioMixer, trackId);
+            }
             mAudioMixer->disable(trackId);
         }
 
@@ -6492,6 +6560,10 @@ PlaybackThread::mixer_state MixerThread::prepareTracks_l(
         }
         // FIXME as a performance optimization, should remember previous zero status
         memset(mSinkBuffer, 0, mNormalFrameCount * mFrameSize);
+    }
+
+    if (mixedTracks != 1) {
+        mSeekTailDeclick = false;
     }
 
     // if any fast tracks, then status is ready

@@ -1553,6 +1553,9 @@ protected:
     float                           mMasterVolume;
     std::atomic<float>              mMasterBalance{};
     audio_utils::Balance            mBalance;
+    float                           mLastMixedSampleL = 0.0f;
+    float                           mLastMixedSampleR = 0.0f;
+    bool                            mSeekTailDeclick = false;
     int                             mNumWrites;
     int                             mNumDelayedWrites;
     bool                            mInWrite;
